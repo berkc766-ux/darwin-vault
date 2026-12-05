@@ -1,11 +1,11 @@
 "use client";
 
-import { ArrowUpRight, CheckCircle2, Dna, FastForward, Loader2, Minus, Plus, Square, TrendingDown, TrendingUp, Sun } from "lucide-react";
+import { ArrowUpRight, CheckCircle2, Dna, FastForward, Loader2, Minus, Plus, RotateCcw, Square, Sun, TrendingDown, TrendingUp } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { addressUrl, CONTRACT_ADDRESS, txUrl } from "@/lib/config";
-import { nick } from "@/lib/names";
-import { epochPnl } from "@/lib/rounds";
-import type { AgentView, EpochResult, EpochView, PriceView, StateView } from "@/lib/types";
+import { nick, nickOf } from "@/lib/names";
+import { armorFee, epochPnl, seasonEpochs } from "@/lib/rounds";
+import type { AgentView, EpochResult, EpochView, PriceView, SeasonResult, StateView } from "@/lib/types";
 import { CreatureAvatar, ratings, speciesHues } from "./Creature";
 import { Island, type Mode } from "./Island";
 import { WalletBar } from "./WalletBar";
@@ -41,6 +41,8 @@ export function Terminal({ initial }: { initial: StateView | null }) {
   const [price, setPrice] = useState<PriceView | null>(null);
   const [busy, setBusy] = useState<Mode | null>(null);
   const [result, setResult] = useState<EpochResult | null>(null);
+  const [seasonResult, setSeasonResult] = useState<SeasonResult | null>(null);
+  const [resetting, setResetting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [latency, setLatency] = useState<Record<string, Latency>>({});
   const [batch, setBatch] = useState<Batch | null>(null);
@@ -94,12 +96,36 @@ export function Terminal({ initial }: { initial: StateView | null }) {
 
   const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+  /** Start a new season on-chain: retire the pool, bring back the 4 founders. */
+  async function newSeason() {
+    if (busyRef.current) return;
+    if (!window.confirm("Start a new season? The 4 current creatures retire and the 4 original founders come back. History stays on-chain.")) return;
+    busyRef.current = true;
+    setResetting(true);
+    setError(null);
+    setBatch(null);
+    try {
+      const r = await fetch("/api/season", { method: "POST" });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+      await refresh();
+      setResult(null);
+      setSeasonResult(j as SeasonResult);
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      busyRef.current = false;
+      setResetting(false);
+    }
+  }
+
   async function trigger(mode: Mode) {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(mode);
     setError(null);
     setBatch(null);
+    setSeasonResult(null);
     try {
       await requestEpoch(mode);
     } catch (e) {
@@ -117,6 +143,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
     busyRef.current = true;
     stopRef.current = false;
     setError(null);
+    setSeasonResult(null);
     const lat: number[] = [];
     const wallStart = performance.now();
     setBatch({ running: true, total: n, done: 0, latencies: [], wallMs: 0, stopped: false });
@@ -142,6 +169,17 @@ export function Terminal({ initial }: { initial: StateView | null }) {
   const hues = useMemo(() => speciesHues(state?.agents ?? [], state?.epochs ?? []), [state]);
   const aliveIds = useMemo(() => state?.aliveIds ?? [], [state]);
   const epochs = useMemo(() => state?.epochs ?? [], [state]);
+  const season = state?.summary.season ?? 1;
+  const seasonStart = state?.summary.seasonStartEpoch ?? 0;
+  const roundsThisSeason = useMemo(() => seasonEpochs(epochs, seasonStart), [epochs, seasonStart]);
+  const locked = !!busy || resetting;
+  // Round numbers restart every season: round = epochId − (epoch the season started at).
+  const seasonStarts = useMemo(() => {
+    const m = new Map<number, number>();
+    for (const e of epochs) m.set(e.season, Math.min(m.get(e.season) ?? Infinity, e.epochId - 1));
+    m.set(season, seasonStart);
+    return m;
+  }, [epochs, season, seasonStart]);
   const epochsDesc = useMemo(() => [...epochs].reverse(), [epochs]);
   const epoch = state?.summary.epoch ?? 0;
 
@@ -162,7 +200,8 @@ export function Terminal({ initial }: { initial: StateView | null }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <Pill label="Round" value={`${epoch}`} />
+          <Pill label="Season" value={`${season}`} />
+          <Pill label="Round" value={`${epoch - seasonStart}`} />
           <Pill label="Generation" value={`${state?.summary.maxGen ?? "—"}`} />
           <Pill label="Last confirm" value={lastFinality !== undefined ? `${lastFinality} ms` : "—"} accent={lastFinality !== undefined} />
           <a
@@ -188,11 +227,21 @@ export function Terminal({ initial }: { initial: StateView | null }) {
         <main className="grid min-h-0 flex-1 grid-cols-1 gap-px bg-line lg:grid-cols-[minmax(0,1fr)_400px]">
           {/* ───────────── left: the island + the four creatures */}
           <section className="flex min-h-[560px] flex-col bg-carbon lg:min-h-0">
-            <Island epochs={epochs} aliveIds={aliveIds} byId={byId} hues={hues} pending={busy} fast={!!batch?.running} />
+            <Island
+              epochs={roundsThisSeason}
+              aliveIds={aliveIds}
+              byId={byId}
+              hues={hues}
+              pending={busy}
+              fast={!!batch?.running}
+              season={season}
+              seasonStart={seasonStart}
+              newcomerEvery={state.summary.newcomerEvery}
+            />
             <div className="grid shrink-0 grid-cols-2 gap-2 border-t border-line bg-carbon p-2 md:grid-cols-4">
               {aliveIds.map((id) => {
                 const a = byId.get(id);
-                return a ? <CreatureCard key={a.id} agent={a} hue={hues.get(a.id) ?? 200} isNew={epoch > 0 && a.bornEpoch === epoch} epoch={epoch} /> : null;
+                return a ? <CreatureCard key={a.id} agent={a} byId={byId} hue={hues.get(a.id) ?? 200} isNew={a.origin !== 0 && epoch > 0 && a.bornEpoch === epoch} epoch={epoch} /> : null;
               })}
             </div>
           </section>
@@ -210,7 +259,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
               <div className="grid grid-cols-3 gap-2">
                 <MarketButton
                   onClick={() => trigger("crash")}
-                  disabled={!!busy}
+                  disabled={locked}
                   loading={busy === "crash"}
                   icon={<TrendingDown className="h-5 w-5" />}
                   title="Crash it"
@@ -219,7 +268,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
                 />
                 <MarketButton
                   onClick={() => trigger("live")}
-                  disabled={!!busy}
+                  disabled={locked}
                   loading={busy === "live"}
                   icon={<Sun className="h-5 w-5" />}
                   title="Real price"
@@ -228,7 +277,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
                 />
                 <MarketButton
                   onClick={() => trigger("rally")}
-                  disabled={!!busy}
+                  disabled={locked}
                   loading={busy === "rally"}
                   icon={<TrendingUp className="h-5 w-5" />}
                   title="Pump it"
@@ -248,7 +297,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
                 ) : (
                   <button
                     onClick={runBatch}
-                    disabled={!!busy}
+                    disabled={locked}
                     className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-ink text-[13px] font-bold text-carbon transition-opacity hover:opacity-90 disabled:opacity-40"
                   >
                     <FastForward className="h-4 w-4" /> Fast-forward {clampGens(gens)} rounds
@@ -257,7 +306,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
                 <div className="flex items-center rounded-lg border border-line">
                   <button
                     onClick={() => setGens((g) => clampGens(g - 1))}
-                    disabled={!!busy || gens <= 1}
+                    disabled={locked || gens <= 1}
                     aria-label="Fewer rounds"
                     className="flex h-full w-8 items-center justify-center text-muted hover:text-ink disabled:opacity-30"
                   >
@@ -268,14 +317,14 @@ export function Terminal({ initial }: { initial: StateView | null }) {
                     min={1}
                     max={10}
                     value={gens}
-                    disabled={!!busy}
+                    disabled={locked}
                     onChange={(e) => setGens(clampGens(e.target.valueAsNumber))}
                     aria-label="Rounds to fast-forward"
                     className="num h-full w-8 bg-transparent text-center text-sm font-bold text-ink outline-none [appearance:textfield] disabled:opacity-50 [&::-webkit-inner-spin-button]:appearance-none"
                   />
                   <button
                     onClick={() => setGens((g) => clampGens(g + 1))}
-                    disabled={!!busy || gens >= 10}
+                    disabled={locked || gens >= 10}
                     aria-label="More rounds"
                     className="flex h-full w-8 items-center justify-center text-muted hover:text-ink disabled:opacity-30"
                   >
@@ -284,7 +333,17 @@ export function Terminal({ initial }: { initial: StateView | null }) {
                 </div>
               </div>
 
-              <Feedback busy={busy} result={result} error={error} batch={batch} />
+              <Feedback busy={busy} result={result} error={error} batch={batch} byId={byId} seasonStart={seasonStart} resetting={resetting} seasonResult={seasonResult} />
+
+              <button
+                onClick={newSeason}
+                disabled={locked}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-line py-1.5 text-[12px] text-muted transition-colors hover:border-muted hover:text-ink disabled:opacity-40"
+                title="Calls startNewSeason() on-chain: the current pool retires and the 4 founders return"
+              >
+                {resetting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+                New season · bring back the 4 original creatures
+              </button>
             </div>
 
             <div className="flex h-9 shrink-0 items-center border-b border-line px-4">
@@ -293,9 +352,15 @@ export function Terminal({ initial }: { initial: StateView | null }) {
             </div>
             <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
               {epochsDesc.length === 0 && <div className="p-4 text-sm text-muted">No rounds yet. Pick a market move above.</div>}
-              {epochsDesc.map((e) => (
-                <HistoryRow key={e.epochId} e={e} byId={byId} lat={e.txHash ? latency[e.txHash.toLowerCase()] : undefined} fresh={e.epochId === result?.epoch} />
-              ))}
+              {epochsDesc.map((e, i) => {
+                const newer = i === 0 ? season : epochsDesc[i - 1].season;
+                return (
+                  <div key={e.epochId}>
+                    {e.season < newer && <SeasonDivider season={newer} />}
+                    <HistoryRow e={e} round={e.epochId - (seasonStarts.get(e.season) ?? 0)} byId={byId} lat={e.txHash ? latency[e.txHash.toLowerCase()] : undefined} fresh={e.epochId === result?.epoch} />
+                  </div>
+                );
+              })}
             </div>
           </section>
         </main>
@@ -345,10 +410,10 @@ function MarketButton({
   );
 }
 
-function CreatureCard({ agent: a, hue, isNew, epoch }: { agent: AgentView; hue: number; isNew: boolean; epoch: number }) {
+function CreatureCard({ agent: a, byId, hue, isNew, epoch }: { agent: AgentView; byId: Map<number, AgentView>; hue: number; isNew: boolean; epoch: number }) {
   const r = ratings(a);
   const age = epoch - a.bornEpoch;
-  const tag = isNew ? "✦ NEWBORN" : a.parentA === 0 ? "ORIGINAL" : `${age} ROUND${age === 1 ? "" : "S"} OLD`;
+  const tag = isNew ? (a.origin === 2 ? "✦ NEWCOMER" : "✦ NEWBORN") : a.origin === 0 ? "ORIGINAL" : `${age} ROUND${age === 1 ? "" : "S"} OLD`;
   return (
     <div
       className={`relative flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden rounded-lg border px-3 pt-2.5 pb-2 ${isNew ? "spawn-flash" : ""}`}
@@ -364,7 +429,7 @@ function CreatureCard({ agent: a, hue, isNew, epoch }: { agent: AgentView; hue: 
         <div className="min-w-0 flex-1">
           <div className="flex items-baseline gap-1.5">
             <span className="truncate text-[16px] leading-tight font-bold" style={{ color: `hsl(${hue} 70% 74%)` }}>
-              {nick(a.id)}
+              {nickOf(a)}
             </span>
             <span className={`ml-auto shrink-0 rounded-full px-1.5 text-[9.5px] leading-4 font-bold ${isNew ? "bg-pos/15 text-pos" : "bg-ink/8 text-muted"}`}>{tag}</span>
           </div>
@@ -393,11 +458,16 @@ function CreatureCard({ agent: a, hue, isNew, epoch }: { agent: AgentView; hue: 
           color="#5ec8ff"
           title={a.momentumBias >= 0 ? `Follows the trend (${a.momentumBias})` : `Bets against the trend (${a.momentumBias})`}
         />
-        <StatBar label="Armor" value={r.shield} color="#b79cff" title={`Never loses more than ${(a.stopLossBps / 100).toFixed(1)}% in a round`} />
+        <StatBar
+          label="Armor"
+          value={r.shield}
+          color="#b79cff"
+          title={`Never loses more than ${(a.stopLossBps / 100).toFixed(1)}% in a round · this insurance costs ${(armorFee(a.stopLossBps) / 100).toFixed(2)}% every round`}
+        />
       </div>
 
       <div className="truncate text-[11px] text-muted">
-        {a.parentA === 0 ? "One of the 4 original creatures" : `Child of ${nick(a.parentA)} & ${nick(a.parentB)}`}
+        {a.origin === 0 ? "One of the 4 original creatures" : a.origin === 2 ? "Newcomer from off the island · random genes" : `Child of ${nick(a.parentA, byId)} & ${nick(a.parentB, byId)}`}
       </div>
     </div>
   );
@@ -423,8 +493,35 @@ function TxLink({ hash, label = "View proof" }: { hash: string; label?: string }
   );
 }
 
-function Feedback({ busy, result, error, batch }: { busy: Mode | null; result: EpochResult | null; error: string | null; batch: Batch | null }) {
+function Feedback({
+  busy,
+  result,
+  error,
+  batch,
+  byId,
+  resetting,
+  seasonResult,
+  seasonStart,
+}: {
+  busy: Mode | null;
+  result: EpochResult | null;
+  error: string | null;
+  batch: Batch | null;
+  byId: Map<number, AgentView>;
+  resetting: boolean;
+  seasonResult: SeasonResult | null;
+  seasonStart: number;
+}) {
   const box = "flex h-[64px] flex-col justify-center gap-1 rounded-lg border px-3 text-[12.5px]";
+
+  if (resetting)
+    return (
+      <div className={`${box} border-line text-muted`}>
+        <div className="flex items-center gap-2">
+          <Loader2 className="h-4 w-4 animate-spin" /> Starting a new season on Monad…
+        </div>
+      </div>
+    );
 
   if (batch?.running) {
     return (
@@ -475,6 +572,19 @@ function Feedback({ busy, result, error, batch }: { busy: Mode | null; result: E
       </div>
     );
   }
+  if (seasonResult && !error)
+    return (
+      <div className={`${box} border-pos/50`}>
+        <div className="flex items-center gap-2 font-semibold text-pos">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          Season {seasonResult.season} started on Monad in <span className="num">{seasonResult.latencyMs} ms</span>
+        </div>
+        <div className="flex items-center gap-2 text-[11.5px] text-muted">
+          <span className="truncate">The 4 original creatures are back</span>
+          <TxLink hash={seasonResult.txHash} />
+        </div>
+      </div>
+    );
   if (!result)
     return (
       <div className={`${box} border-dashed border-line text-muted`}>
@@ -485,11 +595,11 @@ function Feedback({ busy, result, error, batch }: { busy: Mode | null; result: E
     <div className={`${box} border-pos/50`}>
       <div className="flex items-center gap-2 font-semibold text-pos">
         <CheckCircle2 className="h-4 w-4 shrink-0" />
-        Round {result.epoch} confirmed on Monad in <span className="num">{result.latencyMs} ms</span>
+        Round {result.epoch - seasonStart} confirmed on Monad in <span className="num">{result.latencyMs} ms</span>
       </div>
       <div className="flex items-center gap-2 text-[11.5px] text-muted">
         <span className="truncate">
-          {nick(result.eliminatedId)} left · {nick(result.spawnedId)} was born
+          {nick(result.eliminatedId, byId)} left · {nick(result.spawnedId, byId)} {byId.get(result.spawnedId)?.origin === 2 ? "flew in" : "was born"}
         </span>
         <TxLink hash={result.txHash} />
       </div>
@@ -497,14 +607,16 @@ function Feedback({ busy, result, error, batch }: { busy: Mode | null; result: E
   );
 }
 
-function HistoryRow({ e, byId, lat, fresh }: { e: EpochView; byId: Map<number, AgentView>; lat?: Latency; fresh: boolean }) {
+function HistoryRow({ e, round, byId, lat, fresh }: { e: EpochView; round: number; byId: Map<number, AgentView>; lat?: Latency; fresh: boolean }) {
   const dead = byId.get(e.eliminatedAgentId);
   const child = byId.get(e.spawnedAgentId);
   const deadPnl = dead ? epochPnl(dead, e.priceDeltaBps) : 0;
   return (
     <div className={`border-b border-line px-4 py-2 ${fresh ? "row-in" : ""}`}>
       <div className="flex items-center gap-2 text-[12px]">
-        <span className="font-bold text-ink">Round {e.epochId}</span>
+        <span className="font-bold text-ink" title={`Global epoch #${e.epochId}`}>
+          Round {round}
+        </span>
         <span>{MODE_ICON[e.triggerType] ?? "🌤"}</span>
         <span className={`num ${tone(e.priceDeltaBps)}`}>ETH {pct(e.priceDeltaBps, 2)}</span>
         <span className="ml-auto flex items-center gap-2">
@@ -514,14 +626,22 @@ function HistoryRow({ e, byId, lat, fresh }: { e: EpochView; byId: Map<number, A
       </div>
       <div className="mt-0.5 truncate text-[12px] text-muted">
         <span className="text-neg" title={dead?.name}>
-          ✕ {nick(e.eliminatedAgentId)}
+          ✕ {nick(e.eliminatedAgentId, byId)}
         </span>{" "}
         left <span className="num">({pct(deadPnl)})</span> ·{" "}
         <span className="text-pos" title={child?.name}>
-          ✦ {nick(e.spawnedAgentId)}
+          ✦ {nick(e.spawnedAgentId, byId)}
         </span>{" "}
-        born{child ? ` to ${nick(child.parentA)} & ${nick(child.parentB)}` : ""}
+        {e.newcomer ? "flew in (newcomer)" : `born${child ? ` to ${nick(child.parentA, byId)} & ${nick(child.parentB, byId)}` : ""}`}
       </div>
+    </div>
+  );
+}
+
+function SeasonDivider({ season }: { season: number }) {
+  return (
+    <div className="flex items-center gap-2 border-b border-line bg-pos/5 px-4 py-1.5 text-[11.5px] font-semibold text-pos">
+      <RotateCcw className="h-3 w-3" /> Season {season} began · the 4 original creatures returned
     </div>
   );
 }

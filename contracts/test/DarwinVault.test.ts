@@ -36,8 +36,9 @@ describe("DarwinVault", () => {
       .and.to.emit(vault, "EpochCompleted");
 
     const agents = await vault.getAllAgents();
-    // PnL: APEX clamped -1800, IRON -300, HYPER clamped -2400, CONTRA +1680
-    expect(agents.slice(0, 4).map((a: any) => a.lastEpochPnlBps)).to.deep.equal([-1800n, -300n, -2400n, 1680n]);
+    // PnL (incl. armor fee = (2500 - stopLoss) / 40):
+    // APEX clamped -1800, IRON -300-52, HYPER clamped -2400, CONTRA +1680-40
+    expect(agents.slice(0, 4).map((a: any) => a.lastEpochPnlBps)).to.deep.equal([-1800n, -352n, -2400n, 1640n]);
 
     const hyper = agents[2];
     expect(hyper.alive).to.equal(false);
@@ -50,10 +51,13 @@ describe("DarwinVault", () => {
     expect(child.generation).to.equal(2n);
     expect([child.parentA, child.parentB]).to.deep.equal([4n, 2n]); // best, second best
     expect(child.bornEpoch).to.equal(1n);
-    // crossover (parents' mean) ± bounded mutation
-    expect(child.riskBps).to.be.within(1800 - 400, 1800 + 400);
-    expect(child.momentumBias).to.be.within(-22 - 20, -22 + 20);
-    expect(child.stopLossBps).to.be.within(650 - 300, 650 + 300);
+    expect(child.origin).to.equal(1n);
+    expect(child.season).to.equal(1n);
+    // uniform crossover (each gene copied from one parent) ± bounded mutation
+    const near = (v: bigint, opts: number[], amp: number) => opts.some((o) => Math.abs(Number(v) - o) <= amp);
+    expect(near(child.riskBps, [2400, 1200], 700) || [500, 5000].includes(Number(child.riskBps))).to.equal(true);
+    expect(near(child.momentumBias, [-70, 25], 35)).to.equal(true);
+    expect(near(child.stopLossBps, [900, 400], 450) || child.stopLossBps === 200n).to.equal(true);
 
     expect(alive(agents).length).to.equal(4);
     expect(sumWeights(agents)).to.equal(10_000n);
@@ -68,6 +72,8 @@ describe("DarwinVault", () => {
     expect(epochs[0].spawnedAgentId).to.equal(5n);
     expect(epochs[0].triggerType).to.equal("crash");
     expect(epochs[0].blockNumber).to.be.greaterThan(0n);
+    expect(epochs[0].season).to.equal(1n);
+    expect(epochs[0].newcomer).to.equal(false);
     expect(await vault.lastPriceUsd8()).to.equal(crash);
   });
 
@@ -99,10 +105,82 @@ describe("DarwinVault", () => {
     const s = await vault.getSummary();
     expect(s.epoch).to.equal(10n);
     expect(s.deadCount).to.equal(10n);
+    // rounds 3, 6, 9 brought newcomers instead of children
+    const epochs = await vault.getEpochs();
+    expect(epochs.map((e: any) => e.newcomer)).to.deep.equal([false, false, true, false, false, true, false, false, true, false]);
     expect(s.maxGen).to.be.greaterThan(2n);
     const ids = await vault.getAliveIds();
     const agents = await vault.getAllAgents();
     for (const id of ids) expect(agents[Number(id) - 1].alive).to.equal(true);
+  });
+
+  it("every 3rd round a random newcomer replaces the worst instead of a child", async () => {
+    const { vault } = await deploy();
+    await vault.runEpoch((P0 * 90n) / 100n, "crash");
+    await vault.runEpoch((P0 * 100n) / 100n, "rally");
+    await expect(vault.runEpoch((P0 * 95n) / 100n, "live")).to.emit(vault, "AgentSpawned");
+    const agents = await vault.getAllAgents();
+    const n = agents[agents.length - 1];
+    expect(n.origin).to.equal(2n);
+    expect(n.name).to.equal(`WILD-${n.id}`);
+    expect([n.parentA, n.parentB, n.generation]).to.deep.equal([0n, 0n, 1n]);
+    expect(n.riskBps).to.be.within(500, 5000);
+    expect(n.momentumBias).to.be.within(-100, 100);
+    expect(n.stopLossBps).to.be.within(200, 2500);
+    expect(alive(agents).length).to.equal(4);
+    expect(sumWeights(agents)).to.equal(10_000n);
+    const e = (await vault.getEpochs())[2];
+    expect(e.newcomer).to.equal(true);
+    expect(e.spawnedAgentId).to.equal(n.id);
+  });
+
+  it("armor fee: in a calm round a tight stop-loss costs more than it earns", async () => {
+    const { vault } = await deploy();
+    await vault.runEpoch(P0 + P0 / 1000n, "live"); // +0.1%
+    const agents = await vault.getAllAgents();
+    // IRON-SHIELD: aligned 10*25/100=2 → 2*1200/1000=2 → 2 - 52 = -50 (its tight 4% stop is not free)
+    expect(agents[1].lastEpochPnlBps).to.equal(-50n);
+    // HYPER-LEVER: 10*95/100=9 → 9*4800/1000=43 → 43 - 2 = 41
+    expect(agents[2].lastEpochPnlBps).to.equal(41n);
+  });
+
+  it("startNewSeason retires the pool, re-seeds the founders and restarts the newcomer cycle", async () => {
+    const { vault, mallory } = await deploy();
+    await vault.runEpoch((P0 * 90n) / 100n, "crash");
+    await vault.runEpoch((P0 * 110n) / 100n, "rally");
+    await expect(vault.connect(mallory).startNewSeason()).to.be.revertedWithCustomError(vault, "NotOwner");
+    const oldIds = await vault.getAliveIds();
+
+    await expect(vault.startNewSeason()).to.emit(vault, "SeasonStarted").withArgs(2n, 2n);
+    expect(await vault.season()).to.equal(2n);
+    expect(await vault.seasonStartEpoch()).to.equal(2n);
+
+    let agents = await vault.getAllAgents();
+    for (const id of oldIds) {
+      const a = agents[Number(id) - 1];
+      expect([a.alive, a.weight, a.eliminatedEpoch]).to.deep.equal([false, 0n, 2n]);
+    }
+    const ids = (await vault.getAliveIds()).map(Number);
+    expect(ids).to.deep.equal([7, 8, 9, 10]);
+    const founders = ids.map((id) => agents[id - 1]);
+    expect(founders.map((a: any) => a.name)).to.deep.equal(["APEX-TREND", "IRON-SHIELD", "HYPER-LEVER", "CONTRA-PULSE"]);
+    expect(founders.every((a: any) => a.alive && a.weight === 2500n && a.origin === 0n && a.season === 2n && a.bornEpoch === 2n)).to.equal(true);
+    expect((await vault.getSummary()).maxGen).to.equal(1n);
+    expect(sumWeights(agents)).to.equal(10_000n);
+
+    // season round 1 and 2 breed, round 3 (epoch 5) brings a newcomer
+    await vault.runEpoch((P0 * 90n) / 100n, "crash");
+    await vault.runEpoch((P0 * 95n) / 100n, "live");
+    await vault.runEpoch((P0 * 99n) / 100n, "live");
+    const epochs = await vault.getEpochs();
+    expect(epochs.slice(2).map((e: any) => [e.season, e.newcomer])).to.deep.equal([
+      [2n, false],
+      [2n, false],
+      [2n, true],
+    ]);
+    agents = await vault.getAllAgents();
+    expect(alive(agents).length).to.equal(4);
+    expect(sumWeights(agents)).to.equal(10_000n);
   });
 
   it("restricts runEpoch to the operator and rejects bad prices", async () => {

@@ -3,7 +3,7 @@ import type { AgentView, EpochView } from "@/lib/types";
 /**
  * Shared creature renderer (arena + card avatars). Every visual trait is derived from
  * on-chain data only:
- *   hue        ← replayed chain history: distinct among the 4 alive, leaning toward the parents
+ *   hue        ← replayed chain history per season: distinct among the 4 alive
  *   body/face  ← last-epoch PnL (happy & vivid on gains, dull & worried on losses)
  *   crest      ← riskBps            (AGGRESSION: more, taller spikes)
  *   hop/trail  ← |momentumBias|     (PACE)
@@ -12,7 +12,7 @@ import type { AgentView, EpochView } from "@/lib/types";
 
 export type Mood = "happy" | "neutral" | "stressed" | "shocked" | "dead";
 
-const GENESIS_HUES: Record<number, number> = { 1: 28, 2: 200, 3: 330, 4: 262 };
+const FOUNDER_HUES: Record<string, number> = { "APEX-TREND": 28, "IRON-SHIELD": 200, "HYPER-LEVER": 330, "CONTRA-PULSE": 262 };
 const PALETTE = [28, 52, 95, 175, 200, 228, 262, 298, 330];
 
 const hueDist = (a: number, b: number) => {
@@ -26,38 +26,42 @@ const circMean = (a: number, b: number) => {
 };
 
 /**
- * Deterministic creature colors from chain history. Replaying epochs in order, each newborn
- * takes the palette hue farthest from the 3 survivors' (so the 4 alive creatures always look
- * distinct), breaking ties toward its parents' blended hue (family resemblance).
+ * Deterministic creature colors from chain history, season by season. Founders always get
+ * their signature hue; replaying the season's rounds in order, each newcomer or child takes
+ * the palette hue farthest from the 3 survivors (so the 4 alive creatures always look
+ * distinct), a child breaking ties toward its parents' blended hue (family resemblance).
  */
 export function speciesHues(agents: AgentView[], epochs: EpochView[]): Map<number, number> {
   const byId = new Map(agents.map((a) => [a.id, a]));
   const hue = new Map<number, number>();
-  const alive = new Set<number>();
-  for (const a of agents) {
-    if (a.parentA === 0) {
-      hue.set(a.id, GENESIS_HUES[a.id] ?? PALETTE[a.id % PALETTE.length]);
-      alive.add(a.id);
-    }
-  }
-  for (const e of [...epochs].sort((x, y) => x.epochId - y.epochId)) {
-    alive.delete(e.eliminatedAgentId);
-    const child = byId.get(e.spawnedAgentId);
-    if (!child) continue;
-    const others = [...alive].map((id) => hue.get(id) ?? 0);
-    const target = circMean(hue.get(child.parentA) ?? 0, hue.get(child.parentB) ?? 0);
-    let best = PALETTE[0];
-    let bestScore = -Infinity;
-    for (const p of PALETTE) {
-      const spread = others.length ? Math.min(...others.map((o) => hueDist(p, o))) : 180;
-      const score = spread * 1000 - hueDist(p, target);
-      if (score > bestScore) {
-        bestScore = score;
-        best = p;
+  const seasons = [...new Set(agents.map((a) => a.season))].sort((x, y) => x - y);
+  for (const season of seasons) {
+    const alive = new Set<number>();
+    for (const a of agents) {
+      if (a.season === season && a.origin === 0) {
+        hue.set(a.id, FOUNDER_HUES[a.name] ?? PALETTE[a.id % PALETTE.length]);
+        alive.add(a.id);
       }
     }
-    hue.set(child.id, best);
-    alive.add(child.id);
+    for (const e of epochs.filter((x) => x.season === season).sort((x, y) => x.epochId - y.epochId)) {
+      alive.delete(e.eliminatedAgentId);
+      const child = byId.get(e.spawnedAgentId);
+      if (!child) continue;
+      const others = [...alive].map((id) => hue.get(id) ?? 0);
+      const target = child.origin === 1 ? circMean(hue.get(child.parentA) ?? 0, hue.get(child.parentB) ?? 0) : (child.id * 137) % 360;
+      let best = PALETTE[0];
+      let bestScore = -Infinity;
+      for (const p of PALETTE) {
+        const spread = others.length ? Math.min(...others.map((o) => hueDist(p, o))) : 180;
+        const score = spread * 1000 - hueDist(p, target);
+        if (score > bestScore) {
+          bestScore = score;
+          best = p;
+        }
+      }
+      hue.set(child.id, best);
+      alive.add(child.id);
+    }
   }
   for (const a of agents) if (!hue.has(a.id)) hue.set(a.id, PALETTE[a.id % PALETTE.length]);
   return hue;

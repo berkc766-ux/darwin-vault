@@ -62,11 +62,14 @@ export async function readState(): Promise<StateView> {
 async function readStateUncached(): Promise<StateView> {
   const c = { address: CONTRACT_ADDRESS, abi: darwinVaultAbi } as const;
   // Batched into a single Multicall3 eth_call by the client.
-  const [summary, agents, epochs, aliveIds] = await Promise.all([
+  const [summary, agents, epochs, aliveIds, season, seasonStartEpoch, newcomerEvery] = await Promise.all([
     publicClient.readContract({ ...c, functionName: "getSummary" }),
     publicClient.readContract({ ...c, functionName: "getAllAgents" }),
     publicClient.readContract({ ...c, functionName: "getEpochs" }),
     publicClient.readContract({ ...c, functionName: "getAliveIds" }),
+    publicClient.readContract({ ...c, functionName: "season" }),
+    publicClient.readContract({ ...c, functionName: "seasonStartEpoch" }),
+    publicClient.readContract({ ...c, functionName: "NEWCOMER_EVERY" }),
   ]);
   const [epoch, maxGen, lastPrice, totalMon, aliveCount, deadCount] = summary;
 
@@ -85,6 +88,9 @@ async function readStateUncached(): Promise<StateView> {
       totalMon: formatEther(totalMon),
       aliveCount: Number(aliveCount),
       deadCount: Number(deadCount),
+      season: Number(season),
+      seasonStartEpoch: Number(seasonStartEpoch),
+      newcomerEvery: Number(newcomerEvery),
     },
     agents: agents.map((a) => ({
       id: Number(a.id),
@@ -101,6 +107,8 @@ async function readStateUncached(): Promise<StateView> {
       alive: a.alive,
       bornEpoch: Number(a.bornEpoch),
       eliminatedEpoch: Number(a.eliminatedEpoch),
+      origin: a.origin,
+      season: Number(a.season),
     })),
     epochs: epochs.map((e) => ({
       epochId: Number(e.epochId),
@@ -112,6 +120,8 @@ async function readStateUncached(): Promise<StateView> {
       blockNumber: Number(e.blockNumber),
       triggerType: e.triggerType,
       txHash: hashByEpoch.get(Number(e.epochId)) ?? null,
+      season: Number(e.season),
+      newcomer: e.newcomer,
     })),
   };
 }

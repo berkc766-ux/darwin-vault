@@ -13,6 +13,9 @@ export type AgentView = {
   alive: boolean;
   bornEpoch: number;
   eliminatedEpoch: number;
+  /** 0 founder, 1 child of two parents, 2 newcomer with random DNA */
+  origin: number;
+  season: number;
 };
 
 export type EpochView = {
@@ -25,6 +28,9 @@ export type EpochView = {
   blockNumber: number;
   triggerType: string;
   txHash: string | null;
+  season: number;
+  /** the eliminated agent was replaced by a random newcomer, not a child */
+  newcomer: boolean;
 };
 
 export type StateView = {
@@ -37,6 +43,10 @@ export type StateView = {
     totalMon: string;
     aliveCount: number;
     deadCount: number;
+    season: number;
+    /** rounds of the current season have epochId > seasonStartEpoch */
+    seasonStartEpoch: number;
+    newcomerEvery: number;
   };
   /** On-chain pool slots: a newborn takes the slot of the agent it replaced. */
   aliveIds: number[];
@@ -59,4 +69,14 @@ export type EpochResult = {
   spawnedId: number;
   priceDeltaBps: number;
   priceSource: string;
+};
+
+export type SeasonResult = {
+  txHash: string;
+  blockNumber: number;
+  latencyMs: number;
+  usedSyncRpc: boolean;
+  explorerUrl: string;
+  season: number;
+  startEpoch: number;
 };

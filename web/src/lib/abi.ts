@@ -182,6 +182,25 @@ export const darwinVaultAbi = [
     "inputs": [
       {
         "indexed": true,
+        "internalType": "uint256",
+        "name": "season",
+        "type": "uint256"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint256",
+        "name": "startEpoch",
+        "type": "uint256"
+      }
+    ],
+    "name": "SeasonStarted",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
         "internalType": "address",
         "name": "user",
         "type": "address"
@@ -195,6 +214,19 @@ export const darwinVaultAbi = [
     ],
     "name": "Withdrawn",
     "type": "event"
+  },
+  {
+    "inputs": [],
+    "name": "NEWCOMER_EVERY",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
   },
   {
     "inputs": [],
@@ -349,6 +381,16 @@ export const darwinVaultAbi = [
             "internalType": "uint256",
             "name": "eliminatedEpoch",
             "type": "uint256"
+          },
+          {
+            "internalType": "uint8",
+            "name": "origin",
+            "type": "uint8"
+          },
+          {
+            "internalType": "uint256",
+            "name": "season",
+            "type": "uint256"
           }
         ],
         "internalType": "struct DarwinVault.Agent[]",
@@ -404,6 +446,16 @@ export const darwinVaultAbi = [
             "internalType": "string",
             "name": "triggerType",
             "type": "string"
+          },
+          {
+            "internalType": "uint256",
+            "name": "season",
+            "type": "uint256"
+          },
+          {
+            "internalType": "bool",
+            "name": "newcomer",
+            "type": "bool"
           }
         ],
         "internalType": "struct DarwinVault.EpochRecord[]",
@@ -518,6 +570,39 @@ export const darwinVaultAbi = [
       }
     ],
     "name": "runEpoch",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "season",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "seasonStartEpoch",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "startNewSeason",
     "outputs": [],
     "stateMutability": "nonpayable",
     "type": "function"

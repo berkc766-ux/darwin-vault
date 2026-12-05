@@ -5,7 +5,7 @@ export const RPC_URL = process.env.NEXT_PUBLIC_MONAD_RPC_URL || "https://testnet
 export const CHAIN_ID = Number(process.env.NEXT_PUBLIC_MONAD_CHAIN_ID || 10143);
 export const EXPLORER_URL = (process.env.NEXT_PUBLIC_MONAD_EXPLORER_URL || "https://testnet.monadscan.com").replace(/\/$/, "");
 export const CONTRACT_ADDRESS = (process.env.NEXT_PUBLIC_CONTRACT_ADDRESS ||
-  "0xECCB06D4f6A17976E270cB202A87D00EbB7d0445") as `0x${string}`;
+  "0xD13E5f2bDc19a5A1b21910E2f756C539156F6b14") as `0x${string}`;
 
 export const monadTestnet = defineChain({
   id: CHAIN_ID,

@@ -80,6 +80,9 @@ function wander(slot: number, a: AgentView | undefined, t: number): UV {
   ]);
 }
 
+const NEWCOMER_AT = 0.12; // fraction of the mating phase when a newcomer's balloon appears
+const ordinal = (n: number) => `${n}${n % 10 === 1 && n !== 11 ? "st" : n % 10 === 2 && n !== 12 ? "nd" : n % 10 === 3 && n !== 13 ? "rd" : "th"}`;
+
 const foodCount = (bps: number) => Math.min(6, Math.max(1, Math.ceil(Math.abs(bps) / 120)));
 
 type Plan = {
@@ -116,6 +119,11 @@ function plan(round: Round, byId: Map<number, AgentView>, nowMs: number, speed: 
   }
 
   const endOf = (id: number) => food.get(id)?.at(-1) ?? start.get(id)!;
+  if (!round.parents) {
+    // a newcomer lands roughly where the eliminated creature stood
+    const land = clampDisk(lerpUV(endOf(round.eliminated), [0, 0.1], 0.3), 0.75);
+    return { round, t0: nowMs, speed, start, food, drops, meet: { a: land, b: land, egg: land } };
+  }
   const [pa, pb] = round.parents;
   const fa = endOf(pa);
   const fb = endOf(pb);
@@ -137,7 +145,9 @@ const MODE_TEXT: Record<string, { icon: string; label: string }> = {
   rally: { icon: "☀️", label: "Market boom" },
   live: { icon: "🌤", label: "Normal day · real ETH price" },
 };
-const STEPS = ["Market moves", "Race for food", "Weakest leaves", "Best two have a baby"];
+const STEPS = ["Market moves", "Race for food", "Weakest leaves"];
+const STEP_BABY = "Best two have a baby";
+const STEP_NEWCOMER = "A newcomer flies in";
 
 /** Static scenery (depends only on the stage size). */
 function makeScenery(w: number, h: number) {
@@ -169,6 +179,9 @@ export function Island({
   hues,
   pending,
   fast,
+  season,
+  seasonStart,
+  newcomerEvery,
 }: {
   epochs: EpochView[];
   aliveIds: number[];
@@ -176,19 +189,22 @@ export function Island({
   hues: Map<number, number>;
   pending: Mode | null;
   fast: boolean;
+  season: number;
+  seasonStart: number;
+  newcomerEvery: number;
 }) {
   const wrap = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 960, h: 560 });
   const [frame, setFrame] = useState<{ now: number; play: Plan | null }>({ now: 0, play: null });
   const latestId = epochs.length ? epochs[epochs.length - 1].epochId : 0;
 
-  const live = useRef({ epochs, aliveIds, byId, fast });
+  const live = useRef({ epochs, aliveIds, byId, fast, seasonStart });
   const queue = useRef<number[]>([]);
   const seen = useRef<number | null>(null);
   const playing = useRef<Plan | null>(null);
 
   useEffect(() => {
-    live.current = { epochs, aliveIds, byId, fast };
+    live.current = { epochs, aliveIds, byId, fast, seasonStart };
     // First load: act out the latest round so a newcomer immediately sees how it works.
     if (seen.current === null) {
       seen.current = latestId;
@@ -197,7 +213,7 @@ export function Island({
     }
     for (const e of epochs) if (e.epochId > seen.current) queue.current.push(e.epochId);
     seen.current = Math.max(seen.current, latestId);
-  }, [epochs, aliveIds, byId, fast, latestId]);
+  }, [epochs, aliveIds, byId, fast, latestId, seasonStart]);
 
   useLayoutEffect(() => {
     const el = wrap.current;
@@ -214,9 +230,9 @@ export function Island({
       let p = playing.current;
       if (p && (now - p.t0) * p.speed >= TOTAL) p = null;
       if (!p && queue.current.length) {
-        const { epochs: es, aliveIds: ids, byId: m, fast: f } = live.current;
+        const { epochs: es, aliveIds: ids, byId: m, fast: f, seasonStart: ss } = live.current;
         const id = queue.current[0];
-        const round = roundOf(id, es, ids, m);
+        const round = roundOf(id, es, ids, m, ss);
         if (round) {
           queue.current.shift();
           const backlog = queue.current.length;
@@ -246,6 +262,9 @@ export function Island({
       size={size}
       frame={frame}
       latestId={latestId}
+      season={season}
+      seasonStart={seasonStart}
+      newcomerEvery={newcomerEvery}
       scenery={scenery}
       onReplay={replay}
       wrapRef={wrap}
@@ -267,6 +286,9 @@ function Scene({
   size,
   frame,
   latestId,
+  season,
+  seasonStart,
+  newcomerEvery,
   scenery,
   onReplay,
   wrapRef,
@@ -279,6 +301,9 @@ function Scene({
   size: { w: number; h: number };
   frame: { now: number; play: Plan | null };
   latestId: number;
+  season: number;
+  seasonStart: number;
+  newcomerEvery: number;
   scenery: Scenery;
   onReplay: () => void;
   wrapRef: React.RefObject<HTMLDivElement | null>;
@@ -326,7 +351,7 @@ function Scene({
       }
     } else if (ee < B3) cur = F;
     else {
-      const pi = P.round.parents.indexOf(id);
+      const pi = P.round.parents ? P.round.parents.indexOf(id) : -1;
       cur = pi < 0 ? F : lerpUV(F, pi === 0 ? P.meet.a : P.meet.b, ease((ee - B3) / (PH.mate * 0.38)));
     }
     if (ee < B4) return cur;
@@ -365,7 +390,7 @@ function Scene({
     if (!a) continue;
     const isChild = !!R && id === R.child;
     const isOut = !!R && id === R.eliminated;
-    if (isChild && e < B3 + PH.mate * 0.78) continue; // still in the egg
+    if (isChild && e < B3 + PH.mate * (R.newcomer ? NEWCOMER_AT : 0.78)) continue; // in the egg / still in the sky
     if (isOut && e > B3 + 400) continue; // gone
 
     const [u, v] = uvAt(id, t, e);
@@ -400,7 +425,7 @@ function Scene({
         if (e >= B1 + 500 && e < B3) chip = { text: pct(bps), color: bps > 0 ? C.pos : bps < 0 ? C.neg : C.muted };
         if (e >= B2 - 250 && e < TOTAL - 300) {
           const k = R.ranked.indexOf(id);
-          rank = k === 0 ? "BEST" : k === 1 ? "2ND" : k === R.ranked.length - 1 ? "WORST" : k >= 0 ? `${k + 1}RD` : null;
+          rank = k === R.ranked.length - 1 ? "WORST" : R.newcomer ? null : k === 0 ? "BEST" : k === 1 ? "2ND" : k >= 0 ? `${k + 1}RD` : null;
         }
         if (e < B2 && bps < 0) shake = Math.sin(t * 40) * r * 0.05;
       }
@@ -411,12 +436,21 @@ function Scene({
         alpha = 1 - clamp01((out - 0.45) / 0.55);
         squash = 1;
       }
-      if (e >= B3 && R.parents.includes(id)) {
+      if (e >= B3 && R.parents?.includes(id)) {
         mood = "happy";
         const egg = toXY(play.meet.egg);
         look = [Math.sign(egg[0] - x) * 0.8, 0.4];
       }
-      if (isChild) {
+      if (isChild && R.newcomer) {
+        // floats down under a balloon, then hops off
+        const p = clamp01((e - (B3 + PH.mate * NEWCOMER_AT)) / (PH.mate * 0.55));
+        if (p < 1) {
+          lift = (1 - easeOut(p)) * (y + 60);
+          squash = 1;
+          look = [0, 1];
+        }
+        mood = p < 1 ? "shocked" : "happy";
+      } else if (isChild) {
         const k = (e - (B3 + PH.mate * 0.78)) / 700;
         scale = Math.max(0.05, easeOutBack(k));
         mood = "happy";
@@ -456,14 +490,14 @@ function Scene({
 
 
   // ── narration
-  const name = (id: number) => nick(id);
+  const name = (id: number) => nick(id, byId);
   const latestEpoch = epochs.at(-1) ?? null;
   let headline: string;
   let sentence: string;
   if (R && play) {
     const m = MODE_TEXT[R.epoch.triggerType] ?? MODE_TEXT.live;
-    headline = `Round ${R.epoch.epochId} · ${m.icon} ${m.label} · ETH ${pct(R.epoch.priceDeltaBps)}`;
-    const best = R.parents[0];
+    headline = `Round ${R.epoch.epochId - seasonStart} · ${m.icon} ${m.label} · ETH ${pct(R.epoch.priceDeltaBps)}`;
+    const best = R.ranked[0];
     const losers = R.before.filter((id) => (R.pnl.get(id) ?? 0) < 0);
     if (phase === 0)
       sentence =
@@ -486,6 +520,8 @@ function Scene({
       sentence = tied
         ? `It's a tie at ${pct(worst)}, so the all-time record decides: ${name(R.eliminated)} has the weakest record and leaves the island.`
         : `${name(R.eliminated)} had the worst result (${pct(worst)}), so it has to leave the island.`;
+    } else if (!R.parents) {
+      sentence = `Every ${ordinal(newcomerEvery)} round a newcomer arrives instead of a baby: ${name(R.child)} flies in with brand-new random genes, so the island keeps getting fresh ideas.`;
     } else {
       const [a, b] = R.parents;
       const tied = R.before.some((id) => id !== a && id !== b && R.pnl.get(id) === R.pnl.get(b));
@@ -493,17 +529,22 @@ function Scene({
     }
   } else if (pending) {
     const m = MODE_TEXT[pending];
-    headline = `Round ${(latestEpoch?.epochId ?? 0) + 1} · ${m.icon} ${m.label}`;
+    headline = `Round ${(latestEpoch?.epochId ?? seasonStart) - seasonStart + 1} · ${m.icon} ${m.label}`;
     sentence = "Writing this round to the Monad blockchain…";
   } else if (latestEpoch) {
     const child = byId.get(latestEpoch.spawnedAgentId);
-    headline = `Round ${latestEpoch.epochId} done · waiting for the next market move`;
-    sentence = `Last round ${name(latestEpoch.eliminatedAgentId)} left and ${name(latestEpoch.spawnedAgentId)} was born${
-      child ? ` to ${name(child.parentA)} & ${name(child.parentB)}` : ""
-    }. Pick a market move on the right to play the next round →`;
+    headline = `Round ${latestEpoch.epochId - seasonStart} done · waiting for the next market move`;
+    sentence = latestEpoch.newcomer
+      ? `Last round ${name(latestEpoch.eliminatedAgentId)} left and newcomer ${name(latestEpoch.spawnedAgentId)} flew in. Pick a market move on the right to play the next round →`
+      : `Last round ${name(latestEpoch.eliminatedAgentId)} left and ${name(latestEpoch.spawnedAgentId)} was born${
+          child ? ` to ${name(child.parentA)} & ${name(child.parentB)}` : ""
+        }. Pick a market move on the right to play the next round →`;
   } else {
-    headline = "Genesis · 4 founding creatures";
-    sentence = "Pick a market move on the right to play the first round →";
+    headline = `Season ${season} · 4 founding creatures`;
+    sentence =
+      season > 1
+        ? "A fresh start: the 4 original creatures are back on the island. Pick a market move on the right to play the first round →"
+        : "Pick a market move on the right to play the first round →";
   }
 
   // ── drawing helpers
@@ -665,7 +706,7 @@ function Scene({
 
   // hearts + egg (mating)
   const romance: React.ReactNode[] = [];
-  if (play && R && e >= B3 && e < B4 + 200) {
+  if (play && R && R.parents && e >= B3 && e < B4 + 200) {
     const k = (e - B3) / PH.mate;
     const [ex, ey] = toXY(play.meet.egg);
     for (let j = 0; j < 6; j++) {
@@ -704,7 +745,35 @@ function Scene({
     }
   }
 
+  if (play && R && R.newcomer && e >= B3 + PH.mate * NEWCOMER_AT && e < TOTAL) {
+    const s = sprites.find((sp) => sp.id === R.child);
+    if (s) {
+      const landedAt = B3 + PH.mate * (NEWCOMER_AT + 0.55);
+      const away = clamp01((e - landedAt) / 1400);
+      const bodyTop = s.y - s.r * 2 - s.lift;
+      const bx = s.x + away * 60;
+      const by = bodyTop - s.r * 1.5 - away * 180;
+      const br = s.r * 0.95;
+      const hue = hues.get(R.child) ?? 40;
+      romance.push(
+        <g key="balloon" opacity={1 - away}>
+          {away === 0 && (
+            <>
+              <line x1={bx - br * 0.55} y1={by + br * 0.85} x2={s.x - s.r * 0.6} y2={bodyTop + s.r * 0.3} stroke="#d6c7a1" strokeWidth={1.4} />
+              <line x1={bx + br * 0.55} y1={by + br * 0.85} x2={s.x + s.r * 0.6} y2={bodyTop + s.r * 0.3} stroke="#d6c7a1" strokeWidth={1.4} />
+            </>
+          )}
+          <ellipse cx={bx} cy={by} rx={br} ry={br * 1.12} fill={`hsl(${(hue + 180) % 360} 75% 62%)`} />
+          <path d={`M${bx - br * 0.35},${by - br * 1.08} Q${bx - br * 0.55},${by} ${bx - br * 0.3},${by + br * 1.05}`} stroke="#fff" strokeOpacity={0.35} strokeWidth={3} fill="none" />
+          <path d={`M${bx + br * 0.4},${by - br * 1.05} Q${bx + br * 0.2},${by} ${bx + br * 0.45},${by + br * 1.0}`} stroke="#000" strokeOpacity={0.15} strokeWidth={3} fill="none" />
+        </g>,
+      );
+    }
+  }
+
   const stepIdx = phase;
+  const nextNewcomer = newcomerEvery > 0 && (latestId - seasonStart + 1) % newcomerEvery === 0;
+  const steps = [...STEPS, (R ? R.newcomer : nextNewcomer) ? STEP_NEWCOMER : STEP_BABY];
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -736,7 +805,7 @@ function Scene({
             const isOut = !!R && s.id === R.eliminated;
             return (
               <g key={s.id} opacity={s.alpha}>
-                {!isOut || s.out < 0.2 ? <ellipse cx={s.x} cy={s.y} rx={s.r * 0.85 * (1 - s.lift / (s.r * 6))} ry={s.r * 0.22} fill="#000" opacity={0.28} /> : null}
+                {!isOut || s.out < 0.2 ? <ellipse cx={s.x} cy={s.y} rx={s.r * 0.85 * Math.max(0.25, 1 - s.lift / (s.r * 6))} ry={s.r * 0.22} fill="#000" opacity={0.28} /> : null}
                 <g transform={`translate(${s.x},${s.y - s.r * 0.95 * Math.sqrt(s.squash) - s.lift}) scale(${s.scale})`}>
                   {isOut && s.out > 0.15 && <ellipse cx={0} cy={-s.r * 1.45} rx={s.r * 0.6} ry={s.r * 0.15} fill="none" stroke="#e5e7eb" strokeWidth={2} opacity={0.7} />}
                   <CreatureBody
@@ -793,10 +862,11 @@ function Scene({
                         ✕ OUT
                       </text>,
                     );
-                  if (s.newborn && (!R || e > B3 + PH.mate * 0.82))
+                  const arrived = a.origin === 2;
+                  if (s.newborn && (!R || (R.newcomer ? e >= B3 + PH.mate * (NEWCOMER_AT + 0.55) : e > B3 + PH.mate * 0.82)))
                     items.push(
                       <text key="new" x={s.x} y={top - (s.rank ? 40 : 18)} textAnchor="middle" fontSize={11} fontWeight={800} fill="#fff3b0" stroke="#0b0d10" strokeWidth={3} paintOrder="stroke">
-                        ✦ NEWBORN
+                        {arrived ? "✦ NEWCOMER" : "✦ NEWBORN"}
                       </text>,
                     );
                   return items;
@@ -813,7 +883,7 @@ function Scene({
                   paintOrder="stroke"
                   opacity={s.alpha}
                 >
-                  {nick(s.id)}
+                  {nick(s.id, byId)}
                 </text>
               </g>
             );
@@ -841,7 +911,7 @@ function Scene({
       {/* story bar: the four steps of every round + one plain sentence */}
       <div className="shrink-0 border-t border-line bg-panel px-4 py-2.5">
         <div className="flex items-center gap-1.5">
-          {STEPS.map((s, i) => (
+          {steps.map((s, i) => (
             <div
               key={s}
               className={`flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold transition-colors ${

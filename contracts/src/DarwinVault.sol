@@ -4,9 +4,11 @@ pragma solidity ^0.8.24;
 /// @title DarwinVault — self-evolving on-chain strategy arena
 /// @notice A pool of 4 strategy agents, each defined by DNA (risk, momentum bias, stop-loss),
 ///         is scored every epoch against a real market price. The worst agent is eliminated,
-///         the two best survivors breed a mutated child, and vault weights rebalance toward
-///         the fittest strategies. Everything — DNA, PnL, selection, crossover, mutation and
-///         vault accounting — lives in this contract.
+///         the two best survivors breed a mutated child (every 3rd round of a season a random
+///         newcomer arrives instead, to keep the gene pool diverse), and vault weights rebalance
+///         toward the fittest strategies. The owner can start a new season, which retires the
+///         pool and re-seeds the 4 founders. Everything — DNA, PnL, selection, crossover,
+///         mutation, seasons and vault accounting — lives in this contract.
 contract DarwinVault {
     // ─────────────────────────────────────────────────────────────── types
 
@@ -24,7 +26,9 @@ contract DarwinVault {
         int256 lastEpochPnlBps;
         bool alive;
         uint256 bornEpoch;
-        uint256 eliminatedEpoch;
+        uint256 eliminatedEpoch; // also set when a season ends and the pool is retired
+        uint8 origin; // 0 founder, 1 child of two parents, 2 newcomer (random DNA)
+        uint256 season;
     }
 
     struct EpochRecord {
@@ -36,6 +40,8 @@ contract DarwinVault {
         uint256 timestamp;
         uint256 blockNumber; // lets indexers find the tx with a 1-block getLogs
         string triggerType;
+        uint256 season;
+        bool newcomer; // the replacement was a random newcomer, not a child
     }
 
     // ─────────────────────────────────────────────────────────── constants
@@ -50,10 +56,19 @@ contract DarwinVault {
     uint16 internal constant SL_MIN = 200;
     uint16 internal constant SL_MAX = 2500;
 
-    // Mutation amplitudes (± range applied to the parents' average)
-    int256 internal constant RISK_MUT = 400;
-    int256 internal constant MOM_MUT = 20;
-    int256 internal constant SL_MUT = 300;
+    // Mutation amplitudes (± range applied to the gene inherited from one parent)
+    int256 internal constant RISK_MUT = 700;
+    int256 internal constant MOM_MUT = 35;
+    int256 internal constant SL_MUT = 450;
+
+    /// Every Nth round of a season a random newcomer replaces the eliminated agent.
+    uint256 public constant NEWCOMER_EVERY = 3;
+    /// Armor is insurance: a tighter stop-loss costs (SL_MAX - stopLoss) / ARMOR_FEE_DIV bps per round.
+    int256 internal constant ARMOR_FEE_DIV = 40;
+
+    uint8 internal constant ORIGIN_FOUNDER = 0;
+    uint8 internal constant ORIGIN_CHILD = 1;
+    uint8 internal constant ORIGIN_NEWCOMER = 2;
 
     // Fitness used for weighting: BASE + cumulative + last epoch, floored at FLOOR.
     int256 internal constant FITNESS_BASE = 4000;
@@ -67,6 +82,8 @@ contract DarwinVault {
     uint256 public maxGeneration;
     uint256 public nextAgentId = 1;
     uint256 public totalVaultMon;
+    uint256 public season = 1;
+    uint256 public seasonStartEpoch; // rounds of the current season have epochId > this
 
     Agent[] internal agents; // agents[id - 1]
     EpochRecord[] internal epochs;
@@ -98,6 +115,7 @@ contract DarwinVault {
         uint256 spawnedAgentId,
         string triggerType
     );
+    event SeasonStarted(uint256 indexed season, uint256 startEpoch);
 
     error NotOwner();
     error InvalidPrice();
@@ -124,12 +142,15 @@ contract DarwinVault {
         if (initialPriceUsd8 <= 0) revert InvalidPrice();
         owner = msg.sender;
         lastPriceUsd8 = initialPriceUsd8;
-        maxGeneration = 1;
+        _seedFounders();
+    }
 
-        aliveIds[0] = _spawn("APEX-TREND", 1, 0, 0, 3800, 85, 1800, 2500);
-        aliveIds[1] = _spawn("IRON-SHIELD", 1, 0, 0, 1200, 25, 400, 2500);
-        aliveIds[2] = _spawn("HYPER-LEVER", 1, 0, 0, 4800, 95, 2400, 2500);
-        aliveIds[3] = _spawn("CONTRA-PULSE", 1, 0, 0, 2400, -70, 900, 2500);
+    function _seedFounders() internal {
+        maxGeneration = 1;
+        aliveIds[0] = _spawn("APEX-TREND", 1, 0, 0, 3800, 85, 1800, 2500, ORIGIN_FOUNDER);
+        aliveIds[1] = _spawn("IRON-SHIELD", 1, 0, 0, 1200, 25, 400, 2500, ORIGIN_FOUNDER);
+        aliveIds[2] = _spawn("HYPER-LEVER", 1, 0, 0, 4800, 95, 2400, 2500, ORIGIN_FOUNDER);
+        aliveIds[3] = _spawn("CONTRA-PULSE", 1, 0, 0, 2400, -70, 900, 2500, ORIGIN_FOUNDER);
     }
 
     // ───────────────────────────────────────────────────────────── vault
@@ -153,9 +174,24 @@ contract DarwinVault {
 
     // ───────────────────────────────────────────────── evolution engine
 
+    /// @notice Retire the current pool and re-seed the 4 founders as a new season.
+    ///         History (agents + epochs) is kept; the vault and its deposits are untouched.
+    function startNewSeason() external onlyOwner {
+        for (uint256 i; i < POOL_SIZE; ++i) {
+            Agent storage a = agents[aliveIds[i] - 1];
+            a.alive = false;
+            a.weight = 0;
+            a.eliminatedEpoch = currentEpoch;
+        }
+        ++season;
+        seasonStartEpoch = currentEpoch;
+        _seedFounders();
+        emit SeasonStarted(season, currentEpoch);
+    }
+
     /// @notice Score every living agent against the new price, kill the worst,
-    ///         breed the top two, rebalance weights. Operator-only so the arena
-    ///         can't be griefed with fake prices.
+    ///         breed the top two (or admit a newcomer every NEWCOMER_EVERY rounds),
+    ///         rebalance weights. Operator-only so the arena can't be griefed with fake prices.
     function runEpoch(int256 newPriceUsd8, string calldata triggerType) external onlyOwner {
         if (newPriceUsd8 <= 0) revert InvalidPrice();
 
@@ -185,17 +221,25 @@ contract DarwinVault {
         uint256 eliminatedId = loser.id;
         emit AgentEliminated(eliminatedId, epoch, loser.lastEpochPnlBps);
 
-        // 3. Pick the top two survivors as parents.
-        (uint256 slotA, uint256 slotB) = _topTwo(worstSlot);
-        Agent storage pA = agents[aliveIds[slotA] - 1];
-        Agent storage pB = agents[aliveIds[slotB] - 1];
-
-        // 4. Crossover + mutation → child.
-        uint256 childId = _breed(pA, pB, newPriceUsd8);
+        // 3+4. Replace it: every NEWCOMER_EVERY-th round of the season a random newcomer
+        //      arrives (fresh genes, neutral fitness); otherwise the top two survivors breed.
+        bool newcomer = (epoch - seasonStartEpoch) % NEWCOMER_EVERY == 0;
+        uint256 childId;
+        int256 childFitness;
+        if (newcomer) {
+            childId = _newcomer(newPriceUsd8);
+            childFitness = FITNESS_BASE;
+        } else {
+            (uint256 slotA, uint256 slotB) = _topTwo(worstSlot);
+            Agent storage pA = agents[aliveIds[slotA] - 1];
+            Agent storage pB = agents[aliveIds[slotB] - 1];
+            childId = _breed(pA, pB, newPriceUsd8);
+            childFitness = (_fitness(pA) + _fitness(pB)) / 2;
+        }
         aliveIds[worstSlot] = childId;
 
-        // 5. Rebalance vault weights by fitness. Child inherits its parents' mean fitness.
-        _rebalance(worstSlot, (_fitness(pA) + _fitness(pB)) / 2);
+        // 5. Rebalance vault weights by fitness.
+        _rebalance(worstSlot, childFitness);
 
         // 6. Record.
         EpochRecord storage rec = epochs.push();
@@ -207,6 +251,8 @@ contract DarwinVault {
         rec.timestamp = block.timestamp;
         rec.blockNumber = block.number;
         rec.triggerType = triggerType;
+        rec.season = season;
+        rec.newcomer = newcomer;
         lastPriceUsd8 = newPriceUsd8;
 
         emit EpochCompleted(epoch, newPriceUsd8, priceDeltaBps, eliminatedId, childId, triggerType);
@@ -243,10 +289,12 @@ contract DarwinVault {
 
     // ─────────────────────────────────────────────────────────── internals
 
-    /// PnL = (Δprice × momentumBias / 100) × riskBps / 1000, floored at −stopLoss.
+    /// PnL = (Δprice × momentumBias / 100) × riskBps / 1000 − armorFee, floored at −stopLoss.
+    /// armorFee = (SL_MAX − stopLoss) / 40: a tight stop-loss is insurance and insurance costs.
     function _epochPnl(Agent storage a, int256 priceDeltaBps) internal view returns (int256 pnl) {
         int256 aligned = (priceDeltaBps * int256(a.momentumBias)) / 100;
         pnl = (aligned * int256(uint256(a.riskBps))) / 1000;
+        pnl -= (int256(uint256(SL_MAX)) - int256(uint256(a.stopLossBps))) / ARMOR_FEE_DIV;
         int256 floor = -int256(uint256(a.stopLossBps));
         if (pnl < floor) pnl = floor;
     }
@@ -273,9 +321,11 @@ contract DarwinVault {
     function _breed(Agent storage pA, Agent storage pB, int256 price) internal returns (uint256) {
         uint256 seed = uint256(keccak256(abi.encodePacked(block.timestamp, block.prevrandao, nextAgentId, price)));
 
-        int256 risk = (int256(uint256(pA.riskBps)) + int256(uint256(pB.riskBps))) / 2 + _mutation(seed, 0, RISK_MUT);
-        int256 mom = (int256(pA.momentumBias) + int256(pB.momentumBias)) / 2 + _mutation(seed, 1, MOM_MUT);
-        int256 sl = (int256(uint256(pA.stopLossBps)) + int256(uint256(pB.stopLossBps))) / 2 + _mutation(seed, 2, SL_MUT);
+        // Uniform crossover: each gene is copied from one parent (seed bits 96..98), then mutated.
+        // Copying instead of averaging keeps the gene pool from collapsing onto one value.
+        int256 risk = int256(uint256(_pick(seed, 0) ? pA.riskBps : pB.riskBps)) + _mutation(seed, 0, RISK_MUT);
+        int256 mom = int256(_pick(seed, 1) ? pA.momentumBias : pB.momentumBias) + _mutation(seed, 1, MOM_MUT);
+        int256 sl = int256(uint256(_pick(seed, 2) ? pA.stopLossBps : pB.stopLossBps)) + _mutation(seed, 2, SL_MUT);
 
         uint256 gen = (pA.generation > pB.generation ? pA.generation : pB.generation) + 1;
         if (gen > maxGeneration) maxGeneration = gen;
@@ -291,8 +341,22 @@ contract DarwinVault {
             uint16(uint256(_clamp(risk, int256(uint256(RISK_MIN)), int256(uint256(RISK_MAX))))),
             int16(_clamp(mom, MOM_MIN, MOM_MAX)),
             uint16(uint256(_clamp(sl, int256(uint256(SL_MIN)), int256(uint256(SL_MAX))))),
-            0 // set by _rebalance
+            0, // set by _rebalance
+            ORIGIN_CHILD
         );
+    }
+
+    /// A newcomer from outside the island: uniformly random DNA across the full ranges.
+    function _newcomer(int256 price) internal returns (uint256) {
+        uint256 seed = uint256(keccak256(abi.encodePacked("newcomer", block.timestamp, block.prevrandao, nextAgentId, price)));
+        uint16 risk = uint16(uint256(RISK_MIN) + (seed & 0xFFFF) % (uint256(RISK_MAX) - uint256(RISK_MIN) + 1));
+        int16 mom = int16(int256(MOM_MIN) + int256(((seed >> 16) & 0xFFFF) % uint256(int256(MOM_MAX) - int256(MOM_MIN) + 1)));
+        uint16 sl = uint16(uint256(SL_MIN) + ((seed >> 32) & 0xFFFF) % (uint256(SL_MAX) - uint256(SL_MIN) + 1));
+        return _spawn(string.concat("WILD-", _toString(nextAgentId)), 1, 0, 0, risk, mom, sl, 0, ORIGIN_NEWCOMER);
+    }
+
+    function _pick(uint256 seed, uint256 lane) internal pure returns (bool) {
+        return (seed >> (96 + lane)) & 1 == 1;
     }
 
     /// Uniform mutation in [-amp, +amp], drawn from a 16-bit lane of the seed.
@@ -331,7 +395,8 @@ contract DarwinVault {
         uint16 riskBps,
         int16 momentumBias,
         uint16 stopLossBps,
-        uint256 weight
+        uint256 weight,
+        uint8 origin
     ) internal returns (uint256 id) {
         id = nextAgentId++;
         agents.push(
@@ -349,10 +414,12 @@ contract DarwinVault {
                 lastEpochPnlBps: 0,
                 alive: true,
                 bornEpoch: currentEpoch,
-                eliminatedEpoch: 0
+                eliminatedEpoch: 0,
+                origin: origin,
+                season: season
             })
         );
-        if (parentA != 0) emit AgentSpawned(id, gen, parentA, parentB, riskBps, momentumBias, stopLossBps);
+        if (origin != ORIGIN_FOUNDER) emit AgentSpawned(id, gen, parentA, parentB, riskBps, momentumBias, stopLossBps);
     }
 
     function _clamp(int256 v, int256 lo, int256 hi) internal pure returns (int256) {
