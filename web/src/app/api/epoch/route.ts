@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { createWalletClient, encodeFunctionData, http, keccak256, parseEventLogs, type TransactionReceipt } from "viem";
+import { createWalletClient, encodeFunctionData, formatEther, http, keccak256, parseEventLogs, type TransactionReceipt } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { darwinVaultAbi } from "@/lib/abi";
 import { CONTRACT_ADDRESS, monadTestnet, RPC_URL, txUrl } from "@/lib/config";
@@ -17,6 +17,21 @@ type Mode = (typeof MODES)[number];
 const TRANSIENT = /HTTP request failed|fetch failed|timed? ?out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|socket|network|rate limit|429|502|503|504/i;
 const RATE_LIMITED = /rate limit|Status: 429|status: 429|\b429\b/i;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const GAS_HEADROOM = 25_000n;
+
+const mon = (wei: bigint) => Number(formatEther(wei)).toFixed(3);
+function outOfGas(address: string, balance: bigint, need?: bigint) {
+  const needs = need ? `, one epoch needs ~${mon(need)}` : "";
+  return `Operator wallet is out of testnet MON (${mon(balance)} left${needs}). Refill ${address.slice(0, 6)}…${address.slice(-4)} from the Monad faucet.`;
+}
+
+/** viem's shortMessage for a node-side -32000 hides the reason; append the node's own text. */
+function describe(e: unknown): string {
+  if (!(e instanceof Error)) return String(e);
+  const { shortMessage, details } = e as { shortMessage?: string; details?: string };
+  const head = (shortMessage ?? e.message).split("\n")[0];
+  return details && !head.includes(details) ? `${head} (${details})` : head;
+}
 
 /**
  * Run fn; on a transient RPC/network error, back off 300 ms and retry once.
@@ -52,10 +67,11 @@ export async function POST(req: Request) {
   try {
     // 1+2. Price, then build + sign locally so the send itself is a single RPC round-trip.
     // Nothing has been broadcast yet, so a transient failure here is safe to retry wholesale.
-    const { newPrice, priceSource, serializedTransaction } = await withRetry("prepare", async () => {
-      const [lastPrice, spot] = await Promise.all([
+    const { newPrice, priceSource, serializedTransaction, maxCost, balance } = await withRetry("prepare", async () => {
+      const [lastPrice, spot, balance] = await Promise.all([
         publicClient.readContract({ address: CONTRACT_ADDRESS, abi: darwinVaultAbi, functionName: "lastPriceUsd8" }),
         fetchEthPrice().catch(() => null),
+        publicClient.getBalance({ address: account.address }),
       ]);
       let newPrice: bigint;
       let priceSource: string;
@@ -72,11 +88,20 @@ export async function POST(req: Request) {
       }
       const data = encodeFunctionData({ abi: darwinVaultAbi, functionName: "runEpoch", args: [newPrice, mode] });
       const prepared = await wallet.prepareTransactionRequest({ account, to: CONTRACT_ADDRESS, data, chain: monadTestnet });
-      // Small headroom: the child's name length (digits in id/gen) can shift gas slightly.
-      const serializedTransaction = await wallet.signTransaction({ ...prepared, gas: (prepared.gas * 115n) / 100n });
-      return { newPrice, priceSource, serializedTransaction };
+      // Monad bills the full gas LIMIT (not gas used), so keep headroom small and flat:
+      // enough for the child's name/id to grow by a digit, not a 15% tax on every epoch.
+      const gas = prepared.gas + GAS_HEADROOM;
+      const serializedTransaction = await wallet.signTransaction({ ...prepared, gas });
+      const maxCost = gas * (prepared.maxFeePerGas ?? prepared.gasPrice ?? 0n);
+      return { newPrice, priceSource, serializedTransaction, maxCost, balance };
     });
     const hash = keccak256(serializedTransaction);
+
+    // The node rejects an underfunded tx with a bare -32000 that viem renders as
+    // "Missing or invalid parameters" — check first and say what is actually wrong.
+    if (balance < maxCost) {
+      return NextResponse.json({ error: outOfGas(account.address, balance, maxCost), code: "OPERATOR_OUT_OF_GAS" }, { status: 503 });
+    }
 
     // 3. Send. Prefer eth_sendRawTransactionSync (EIP-7966): receipt in the same round-trip.
     // Every retry below re-broadcasts the SAME signed tx (same nonce, same hash), so it can
@@ -124,7 +149,11 @@ export async function POST(req: Request) {
     return NextResponse.json(result);
   } catch (e) {
     console.error("[epoch] failed:", e);
-    const msg = e instanceof Error ? (e as { shortMessage?: string }).shortMessage ?? e.message : String(e);
+    let msg = describe(e);
+    if (/insufficient|funds|balance/i.test(msg)) {
+      const bal = await publicClient.getBalance({ address: account.address }).catch(() => null);
+      if (bal !== null) msg = outOfGas(account.address, bal);
+    }
     return NextResponse.json({ error: msg }, { status: 500 });
   }
 }
