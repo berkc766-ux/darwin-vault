@@ -3,7 +3,7 @@ import { formatEther, getAbiItem } from "viem";
 import { darwinVaultAbi } from "./abi";
 import { CONTRACT_ADDRESS, EXPLORER_URL } from "./config";
 import { publicClient } from "./chain.server";
-import type { StateView } from "./types";
+import type { OperatorView, StateView } from "./types";
 
 const epochCompleted = getAbiItem({ abi: darwinVaultAbi, name: "EpochCompleted" });
 // Epoch → tx hash is immutable, so warm instances never look one up twice.
@@ -35,6 +35,22 @@ async function fillTxHashes(epochs: readonly { epochId: bigint; blockNumber: big
   }
 }
 
+// The cost of a round is read once per round from its own tx: Monad bills gas limit × price.
+const roundCost = new Map<string, number>();
+async function readOperator(address: `0x${string}`, lastEpochTx: string | null): Promise<OperatorView | null> {
+  try {
+    const balance = await publicClient.getBalance({ address });
+    if (lastEpochTx && !roundCost.has(lastEpochTx)) {
+      const hash = lastEpochTx as `0x${string}`;
+      const [tx, receipt] = await Promise.all([publicClient.getTransaction({ hash }), publicClient.getTransactionReceipt({ hash })]);
+      roundCost.set(lastEpochTx, Number(formatEther(tx.gas * receipt.effectiveGasPrice)));
+    }
+    return { address, balanceMon: Number(formatEther(balance)), roundCostMon: lastEpochTx ? (roundCost.get(lastEpochTx) ?? null) : null };
+  } catch {
+    return null; // the panel hides the gauge rather than showing a wrong number
+  }
+}
+
 // Short shared cache + in-flight dedupe: concurrent polls/viewers cost one set of RPC calls.
 const STATE_TTL_MS = 1500;
 let cached: { at: number; value: StateView } | null = null;
@@ -62,7 +78,7 @@ export async function readState(): Promise<StateView> {
 async function readStateUncached(): Promise<StateView> {
   const c = { address: CONTRACT_ADDRESS, abi: darwinVaultAbi } as const;
   // Batched into a single Multicall3 eth_call by the client.
-  const [summary, agents, epochs, aliveIds, season, seasonStartEpoch, newcomerEvery] = await Promise.all([
+  const [summary, agents, epochs, aliveIds, season, seasonStartEpoch, newcomerEvery, owner, entropy, seedSequence, seedReady, seasonSeed] = await Promise.all([
     publicClient.readContract({ ...c, functionName: "getSummary" }),
     publicClient.readContract({ ...c, functionName: "getAllAgents" }),
     publicClient.readContract({ ...c, functionName: "getEpochs" }),
@@ -70,17 +86,26 @@ async function readStateUncached(): Promise<StateView> {
     publicClient.readContract({ ...c, functionName: "season" }),
     publicClient.readContract({ ...c, functionName: "seasonStartEpoch" }),
     publicClient.readContract({ ...c, functionName: "NEWCOMER_EVERY" }),
+    publicClient.readContract({ ...c, functionName: "owner" }),
+    publicClient.readContract({ ...c, functionName: "entropy" }),
+    publicClient.readContract({ ...c, functionName: "seedSequence" }),
+    publicClient.readContract({ ...c, functionName: "seedReady" }),
+    publicClient.readContract({ ...c, functionName: "seasonSeed" }),
   ]);
   const [epoch, maxGen, lastPrice, totalMon, aliveCount, deadCount] = summary;
 
   // Each EpochRecord stores its block number, which bounds the getLogs search for its tx.
   await fillTxHashes(epochs.slice(-TX_LOOKBACK));
   const hashByEpoch = new Map(epochs.map((e) => [Number(e.epochId), txCache.get(Number(e.epochId)) ?? null]));
+  const lastHash = epochs.length ? (hashByEpoch.get(Number(epochs[epochs.length - 1].epochId)) ?? null) : null;
+  const operator = await readOperator(owner, lastHash);
 
   return {
     contract: CONTRACT_ADDRESS,
     aliveIds: aliveIds.map(Number),
     explorer: EXPLORER_URL,
+    operator,
+    randomness: { entropy, seedSequence: Number(seedSequence), seedReady, seasonSeed },
     summary: {
       epoch: Number(epoch),
       maxGen: Number(maxGen),
@@ -122,6 +147,7 @@ async function readStateUncached(): Promise<StateView> {
       txHash: hashByEpoch.get(Number(e.epochId)) ?? null,
       season: Number(e.season),
       newcomer: e.newcomer,
+      randomSource: e.randomSource,
     })),
   };
 }

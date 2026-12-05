@@ -1,11 +1,13 @@
 {
   "network": "monadTestnet",
   "chainId": 10143,
-  "address": "0xD13E5f2bDc19a5A1b21910E2f756C539156F6b14",
-  "deployTx": "0x97fbeaa7534894103812db6462f5045dcf9cc8ecef6a47c642a0193aede67479",
-  "blockNumber": 85514535,
+  "address": "0x7d96BcD574eEE1B429D326d65095E8B21DDbE599",
+  "deployTx": "0xadd29cefee4d080ef5c2f7cfee6e010e857436b531d6ec4cc41224adb7ecd60e",
+  "blockNumber": 85520893,
   "operator": "0xB8cd38edfE52F98c5149825825eF11F0215c203f",
-  "seedPriceUsd8": "137228000000",
+  "seedPriceUsd8": "135980000000",
   "seedPriceSource": "binance",
-  "deployedAt": "2026-12-05T11:49:28.160Z"
+  "entropy": "0x825c0390f379C631f3Cf11A82a37D20BddF93c07",
+  "seedRequestTx": "0x57553598199703baf843c5fca23fafb2d69112f1efd50e8e11bf4c0983657dd6",
+  "deployedAt": "2026-12-05T12:21:28.337Z"
 }

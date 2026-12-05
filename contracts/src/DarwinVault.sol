@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+/// Pyth Entropy v2 (https://docs.pyth.network/entropy): verifiable randomness, delivered by callback.
+interface IEntropyV2 {
+    function requestV2() external payable returns (uint64 assignedSequenceNumber);
+    function getFeeV2() external view returns (uint128 feeAmount);
+}
+
 /// @title DarwinVault — self-evolving on-chain strategy arena
 /// @notice A pool of 4 strategy agents, each defined by DNA (risk, momentum bias, stop-loss),
 ///         is scored every epoch against a real market price. The worst agent is eliminated,
@@ -9,6 +15,10 @@ pragma solidity ^0.8.24;
 ///         toward the fittest strategies. The owner can start a new season, which retires the
 ///         pool and re-seeds the 4 founders. Everything — DNA, PnL, selection, crossover,
 ///         mutation, seasons and vault accounting — lives in this contract.
+///         Randomness: each season asks Pyth Entropy for a 32-byte seed; every mutation and
+///         newcomer of that season is drawn from it, so neither the operator nor a block producer
+///         can steer the genes. Until the seed arrives (≈1 block) a round falls back to block
+///         randomness, and every round records which source it used.
 contract DarwinVault {
     // ─────────────────────────────────────────────────────────────── types
 
@@ -42,6 +52,7 @@ contract DarwinVault {
         string triggerType;
         uint256 season;
         bool newcomer; // the replacement was a random newcomer, not a child
+        uint8 randomSource; // 0 block randomness (fallback), 1 Pyth Entropy season seed
     }
 
     // ─────────────────────────────────────────────────────────── constants
@@ -70,6 +81,9 @@ contract DarwinVault {
     uint8 internal constant ORIGIN_CHILD = 1;
     uint8 internal constant ORIGIN_NEWCOMER = 2;
 
+    uint8 public constant RANDOM_BLOCK = 0;
+    uint8 public constant RANDOM_PYTH = 1;
+
     // Fitness used for weighting: BASE + cumulative + last epoch, floored at FLOOR.
     int256 internal constant FITNESS_BASE = 4000;
     int256 internal constant FITNESS_FLOOR = 250;
@@ -84,6 +98,11 @@ contract DarwinVault {
     uint256 public totalVaultMon;
     uint256 public season = 1;
     uint256 public seasonStartEpoch; // rounds of the current season have epochId > this
+
+    IEntropyV2 public immutable entropy; // address(0) → block randomness only
+    uint64 public seedSequence; // Pyth request number of the current season's seed (0 = none)
+    bytes32 public seasonSeed; // revealed Pyth random number for the current season
+    bool public seedReady;
 
     Agent[] internal agents; // agents[id - 1]
     EpochRecord[] internal epochs;
@@ -116,6 +135,8 @@ contract DarwinVault {
         string triggerType
     );
     event SeasonStarted(uint256 indexed season, uint256 startEpoch);
+    event SeedRequested(uint256 indexed season, uint64 sequenceNumber, uint256 fee);
+    event SeedRevealed(uint256 indexed season, uint64 sequenceNumber, bytes32 seed);
 
     error NotOwner();
     error InvalidPrice();
@@ -123,6 +144,9 @@ contract DarwinVault {
     error InsufficientBalance();
     error TransferFailed();
     error Reentrancy();
+    error NoEntropy();
+    error FeeTooLow();
+    error NotEntropy();
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
@@ -138,9 +162,10 @@ contract DarwinVault {
 
     // ───────────────────────────────────────────────────────── constructor
 
-    constructor(int256 initialPriceUsd8) {
+    constructor(int256 initialPriceUsd8, address entropy_) {
         if (initialPriceUsd8 <= 0) revert InvalidPrice();
         owner = msg.sender;
+        entropy = IEntropyV2(entropy_);
         lastPriceUsd8 = initialPriceUsd8;
         _seedFounders();
     }
@@ -174,9 +199,46 @@ contract DarwinVault {
 
     // ───────────────────────────────────────────────── evolution engine
 
+    // ─────────────────────────────────────────────────────── randomness
+
+    /// @notice Ask Pyth Entropy for this season's seed. Send at least `entropy.getFeeV2()`;
+    ///         any excess is refunded. Rounds use block randomness until the seed is revealed.
+    function requestSeed() public payable onlyOwner {
+        if (address(entropy) == address(0)) revert NoEntropy();
+        uint256 fee = entropy.getFeeV2();
+        if (msg.value < fee) revert FeeTooLow();
+        seedReady = false;
+        seasonSeed = bytes32(0);
+        seedSequence = entropy.requestV2{value: fee}();
+        emit SeedRequested(season, seedSequence, fee);
+        if (msg.value > fee) {
+            (bool ok,) = payable(msg.sender).call{value: msg.value - fee}("");
+            if (!ok) revert TransferFailed();
+        }
+    }
+
+    /// Called by the Entropy contract with the revealed random number.
+    function _entropyCallback(uint64 sequenceNumber, address, bytes32 randomNumber) external {
+        if (msg.sender != address(entropy) || address(entropy) == address(0)) revert NotEntropy();
+        if (sequenceNumber != seedSequence) return; // a stale request from an earlier season
+        seasonSeed = randomNumber;
+        seedReady = true;
+        emit SeedRevealed(season, sequenceNumber, randomNumber);
+    }
+
+    /// A fresh 256-bit draw for one spawn: from the season's Pyth seed when it has arrived,
+    /// else from block data. Agent ids are unique, so every draw of a season is distinct.
+    function _draw(bytes32 salt) internal view returns (uint256 seed, uint8 source) {
+        if (seedReady) return (uint256(keccak256(abi.encodePacked(seasonSeed, nextAgentId, salt))), RANDOM_PYTH);
+        return (uint256(keccak256(abi.encodePacked(block.timestamp, block.prevrandao, nextAgentId, salt))), RANDOM_BLOCK);
+    }
+
+    // ───────────────────────────────────────────────── evolution engine
+
     /// @notice Retire the current pool and re-seed the 4 founders as a new season.
     ///         History (agents + epochs) is kept; the vault and its deposits are untouched.
-    function startNewSeason() external onlyOwner {
+    ///         Send the Entropy fee to request the new season's seed in the same transaction.
+    function startNewSeason() external payable onlyOwner {
         for (uint256 i; i < POOL_SIZE; ++i) {
             Agent storage a = agents[aliveIds[i] - 1];
             a.alive = false;
@@ -186,7 +248,11 @@ contract DarwinVault {
         ++season;
         seasonStartEpoch = currentEpoch;
         _seedFounders();
+        seedReady = false;
+        seasonSeed = bytes32(0);
+        seedSequence = 0;
         emit SeasonStarted(season, currentEpoch);
+        if (msg.value > 0) requestSeed();
     }
 
     /// @notice Score every living agent against the new price, kill the worst,
@@ -226,14 +292,15 @@ contract DarwinVault {
         bool newcomer = (epoch - seasonStartEpoch) % NEWCOMER_EVERY == 0;
         uint256 childId;
         int256 childFitness;
+        (uint256 seed, uint8 randomSource) = _draw(newcomer ? bytes32("newcomer") : bytes32("child"));
         if (newcomer) {
-            childId = _newcomer(newPriceUsd8);
+            childId = _newcomer(seed);
             childFitness = FITNESS_BASE;
         } else {
             (uint256 slotA, uint256 slotB) = _topTwo(worstSlot);
             Agent storage pA = agents[aliveIds[slotA] - 1];
             Agent storage pB = agents[aliveIds[slotB] - 1];
-            childId = _breed(pA, pB, newPriceUsd8);
+            childId = _breed(pA, pB, seed);
             childFitness = (_fitness(pA) + _fitness(pB)) / 2;
         }
         aliveIds[worstSlot] = childId;
@@ -253,6 +320,7 @@ contract DarwinVault {
         rec.triggerType = triggerType;
         rec.season = season;
         rec.newcomer = newcomer;
+        rec.randomSource = randomSource;
         lastPriceUsd8 = newPriceUsd8;
 
         emit EpochCompleted(epoch, newPriceUsd8, priceDeltaBps, eliminatedId, childId, triggerType);
@@ -318,9 +386,7 @@ contract DarwinVault {
         }
     }
 
-    function _breed(Agent storage pA, Agent storage pB, int256 price) internal returns (uint256) {
-        uint256 seed = uint256(keccak256(abi.encodePacked(block.timestamp, block.prevrandao, nextAgentId, price)));
-
+    function _breed(Agent storage pA, Agent storage pB, uint256 seed) internal returns (uint256) {
         // Uniform crossover: each gene is copied from one parent (seed bits 96..98), then mutated.
         // Copying instead of averaging keeps the gene pool from collapsing onto one value.
         int256 risk = int256(uint256(_pick(seed, 0) ? pA.riskBps : pB.riskBps)) + _mutation(seed, 0, RISK_MUT);
@@ -347,9 +413,7 @@ contract DarwinVault {
     }
 
     /// A newcomer from outside the island: uniformly random DNA across the full ranges.
-    function _newcomer(int256 price) internal returns (uint256) {
-        uint256 seed = uint256(keccak256(abi.encodePacked("newcomer", block.timestamp, block.prevrandao, nextAgentId, price)));
-        uint16 risk = uint16(uint256(RISK_MIN) + (seed & 0xFFFF) % (uint256(RISK_MAX) - uint256(RISK_MIN) + 1));
+    function _newcomer(uint256 seed) internal returns (uint256) {        uint16 risk = uint16(uint256(RISK_MIN) + (seed & 0xFFFF) % (uint256(RISK_MAX) - uint256(RISK_MIN) + 1));
         int16 mom = int16(int256(MOM_MIN) + int256(((seed >> 16) & 0xFFFF) % uint256(int256(MOM_MAX) - int256(MOM_MIN) + 1)));
         uint16 sl = uint16(uint256(SL_MIN) + ((seed >> 32) & 0xFFFF) % (uint256(SL_MAX) - uint256(SL_MIN) + 1));
         return _spawn(string.concat("WILD-", _toString(nextAgentId)), 1, 0, 0, risk, mom, sl, 0, ORIGIN_NEWCOMER);

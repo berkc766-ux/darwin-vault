@@ -31,6 +31,24 @@ export type EpochView = {
   season: number;
   /** the eliminated agent was replaced by a random newcomer, not a child */
   newcomer: boolean;
+  /** 0 block randomness (fallback), 1 the season's Pyth Entropy seed */
+  randomSource: number;
+};
+
+/** The operator wallet that signs every round; its testnet MON pays the gas. */
+export type OperatorView = {
+  address: string;
+  balanceMon: number;
+  /** what the latest round actually cost (Monad bills gas limit × price), null before the first round */
+  roundCostMon: number | null;
+};
+
+/** Where the current season's randomness comes from. */
+export type RandomnessView = {
+  entropy: string; // Pyth Entropy contract, zero address when disabled
+  seedSequence: number; // Pyth request number, 0 = none requested this season
+  seedReady: boolean;
+  seasonSeed: string;
 };
 
 export type StateView = {
@@ -48,6 +66,8 @@ export type StateView = {
     seasonStartEpoch: number;
     newcomerEvery: number;
   };
+  operator: OperatorView | null;
+  randomness: RandomnessView;
   /** On-chain pool slots: a newborn takes the slot of the agent it replaced. */
   aliveIds: number[];
   agents: AgentView[];
@@ -79,4 +99,7 @@ export type SeasonResult = {
   explorerUrl: string;
   season: number;
   startEpoch: number;
+  /** Pyth Entropy request for the new season's seed (0 when none was paid for) */
+  seedSequence: number;
+  seedFeeMon: number;
 };

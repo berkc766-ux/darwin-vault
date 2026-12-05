@@ -28,11 +28,22 @@ async function main() {
   const { price, source } = await livePriceUsd8();
   console.log(`seed price $${Number(price) / 1e8} (${source})`);
 
-  const vault = await ethers.deployContract("DarwinVault", [price]);
+  // Pyth Entropy v2 on Monad Testnet (default provider 0x6CC1…6344).
+  const entropyAddress = process.env.PYTH_ENTROPY_ADDRESS || "0x825c0390f379C631f3Cf11A82a37D20BddF93c07";
+  const vault = await ethers.deployContract("DarwinVault", [price, entropyAddress]);
   const tx = vault.deploymentTransaction()!;
   await vault.waitForDeployment();
   const address = await vault.getAddress();
   const receipt = await tx.wait();
+
+  // Season 1's random seed from Pyth Entropy (revealed by the provider ≈1 block later).
+  const entropy = await ethers.getContractAt(["function getFeeV2() view returns (uint128)"], entropyAddress);
+  const fee = await entropy.getFeeV2();
+  const seedTx = await vault.requestSeed({ value: fee });
+  await seedTx.wait();
+  console.log(`seed requested: tx ${seedTx.hash}, fee ${ethers.formatEther(fee)} MON, sequence ${await vault.seedSequence()}`);
+  for (let i = 0; i < 30 && !(await vault.seedReady()); i++) await new Promise((r) => setTimeout(r, 1000));
+  console.log(`seed ready: ${await vault.seedReady()} ${await vault.seasonSeed()}`);
 
   const out = {
     network: network.name,
@@ -43,6 +54,8 @@ async function main() {
     operator: deployer.address,
     seedPriceUsd8: price.toString(),
     seedPriceSource: source,
+    entropy: entropyAddress,
+    seedRequestTx: seedTx.hash,
     deployedAt: new Date().toISOString(),
   };
   const dir = path.join(__dirname, "..", "deployments");

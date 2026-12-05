@@ -1,9 +1,10 @@
 "use client";
 
-import { Loader2, RotateCcw } from "lucide-react";
+import { Loader2, RotateCcw, Volume2, VolumeX } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { nick } from "@/lib/names";
 import { roundOf, type Round } from "@/lib/rounds";
+import { setSoundEnabled, sfx, soundEnabled, unlock } from "@/lib/sfx";
 import type { AgentView, EpochView } from "@/lib/types";
 import { bodyColors, CreatureBody, moodOf, type Mood } from "./Creature";
 
@@ -140,6 +141,30 @@ function plan(round: Round, byId: Map<number, AgentView>, nowMs: number, speed: 
   };
 }
 
+/** Queue the round's sounds on the audio clock, timed to the same phase maths the scene uses. */
+function soundtrack(p: Plan) {
+  const at = (ms: number) => ms / p.speed / 1000;
+  const R = p.round;
+  const busy = p.speed > 2; // fast-forward: only the headline beats
+  if (R.epoch.triggerType === "crash") {
+    sfx.thunder(at(260));
+    if (!busy) sfx.thunder(at(520));
+  } else if (R.epoch.triggerType === "rally") sfx.sunshine(at(120));
+  else sfx.breeze(at(0));
+  if (!busy) {
+    for (const pts of p.food.values()) pts.forEach((_, j) => sfx.munch(at(B1 + ((j + 0.92) / pts.length) * PH.forage * 0.88)));
+    if (p.drops.size) sfx.drop(at(B1 + 500));
+  }
+  sfx.out(at(B2 + 200));
+  if (R.newcomer) {
+    sfx.balloon(at(B3 + PH.mate * NEWCOMER_AT));
+    sfx.land(at(B3 + PH.mate * (NEWCOMER_AT + 0.55)));
+  } else {
+    if (!busy) sfx.hearts(at(B3 + PH.mate * 0.38));
+    sfx.hatch(at(B3 + PH.mate * 0.78));
+  }
+}
+
 const MODE_TEXT: Record<string, { icon: string; label: string }> = {
   crash: { icon: "⛈", label: "Market crash" },
   rally: { icon: "☀️", label: "Market boom" },
@@ -202,6 +227,23 @@ export function Island({
   const queue = useRef<number[]>([]);
   const seen = useRef<number | null>(null);
   const playing = useRef<Plan | null>(null);
+  const [soundOn, setSoundOn] = useState(false);
+
+  useEffect(() => {
+    setSoundOn(soundEnabled());
+    // Audio may only start after a user gesture; any click or key on the page unlocks it.
+    const onGesture = () => unlock();
+    window.addEventListener("pointerdown", onGesture);
+    window.addEventListener("keydown", onGesture);
+    return () => {
+      window.removeEventListener("pointerdown", onGesture);
+      window.removeEventListener("keydown", onGesture);
+    };
+  }, []);
+  const toggleSound = () => {
+    setSoundEnabled(!soundOn);
+    setSoundOn(!soundOn);
+  };
 
   useEffect(() => {
     live.current = { epochs, aliveIds, byId, fast, seasonStart };
@@ -218,7 +260,11 @@ export function Island({
   useLayoutEffect(() => {
     const el = wrap.current;
     if (!el) return;
-    const ro = new ResizeObserver(([e]) => setSize({ w: e.contentRect.width, h: e.contentRect.height }));
+    // While another tab is shown the island is display:none (0×0): keep the last real size.
+    const ro = new ResizeObserver(([e]) => {
+      const { width, height } = e.contentRect;
+      if (width > 0 && height > 0) setSize({ w: width, h: height });
+    });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -237,6 +283,7 @@ export function Island({
           queue.current.shift();
           const backlog = queue.current.length;
           p = plan(round, m, now, f || backlog > 0 ? Math.min(5, 2.6 + backlog * 0.6) : 1);
+          soundtrack(p);
         } else if (!es.some((e) => e.epochId === id)) queue.current.shift();
       }
       playing.current = p;
@@ -267,6 +314,8 @@ export function Island({
       newcomerEvery={newcomerEvery}
       scenery={scenery}
       onReplay={replay}
+      soundOn={soundOn}
+      onToggleSound={toggleSound}
       wrapRef={wrap}
     />
   );
@@ -291,6 +340,8 @@ function Scene({
   newcomerEvery,
   scenery,
   onReplay,
+  soundOn,
+  onToggleSound,
   wrapRef,
 }: {
   epochs: EpochView[];
@@ -306,6 +357,8 @@ function Scene({
   newcomerEvery: number;
   scenery: Scenery;
   onReplay: () => void;
+  soundOn: boolean;
+  onToggleSound: () => void;
   wrapRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const { w, h } = size;
@@ -899,13 +952,23 @@ function Scene({
           <span className="truncate">{headline}</span>
           {play && play.speed > 1 && <span className="num rounded-full bg-ink/15 px-2 text-[10.5px]">⏩ {play.speed.toFixed(1)}×</span>}
         </div>
-        <button
-          onClick={onReplay}
-          disabled={!!play || !latestId}
-          className="absolute top-3 right-4 flex items-center gap-1.5 rounded-full bg-black/45 px-3 py-1.5 text-[12px] text-muted backdrop-blur-sm transition-colors hover:text-ink disabled:opacity-40"
-        >
-          <RotateCcw className="h-3.5 w-3.5" /> Replay last round
-        </button>
+        <div className="absolute top-3 right-4 flex items-center gap-1.5">
+          <button
+            onClick={onToggleSound}
+            aria-label={soundOn ? "Mute sound effects" : "Turn sound effects on"}
+            title={soundOn ? "Sound on" : "Sound off"}
+            className="flex h-[30px] w-[30px] items-center justify-center rounded-full bg-black/45 text-muted backdrop-blur-sm transition-colors hover:text-ink"
+          >
+            {soundOn ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+          </button>
+          <button
+            onClick={onReplay}
+            disabled={!!play || !latestId}
+            className="flex items-center gap-1.5 rounded-full bg-black/45 px-3 py-1.5 text-[12px] text-muted backdrop-blur-sm transition-colors hover:text-ink disabled:opacity-40"
+          >
+            <RotateCcw className="h-3.5 w-3.5" /> Replay last round
+          </button>
+        </div>
       </div>
 
       {/* story bar: the four steps of every round + one plain sentence */}

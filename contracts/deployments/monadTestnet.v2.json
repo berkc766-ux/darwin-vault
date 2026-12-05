@@ -1,0 +1,11 @@
+{
+  "network": "monadTestnet",
+  "chainId": 10143,
+  "address": "0xD13E5f2bDc19a5A1b21910E2f756C539156F6b14",
+  "deployTx": "0x97fbeaa7534894103812db6462f5045dcf9cc8ecef6a47c642a0193aede67479",
+  "blockNumber": 85514535,
+  "operator": "0xB8cd38edfE52F98c5149825825eF11F0215c203f",
+  "seedPriceUsd8": "137228000000",
+  "seedPriceSource": "binance",
+  "deployedAt": "2026-12-05T11:49:28.160Z"
+}

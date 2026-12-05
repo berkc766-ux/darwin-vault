@@ -5,9 +5,18 @@ const P0 = 3_000n * 10n ** 8n; // $3000.00000000
 
 async function deploy() {
   const [owner, alice, mallory] = await ethers.getSigners();
-  const vault = await ethers.deployContract("DarwinVault", [P0]);
+  const vault = await ethers.deployContract("DarwinVault", [P0, ethers.ZeroAddress]);
   return { vault, owner, alice, mallory };
 }
+
+async function deployWithEntropy() {
+  const [owner, alice, mallory] = await ethers.getSigners();
+  const entropy = await ethers.deployContract("MockEntropy");
+  const vault = await ethers.deployContract("DarwinVault", [P0, await entropy.getAddress()]);
+  return { vault, entropy, owner, alice, mallory };
+}
+const FEE = ethers.parseEther("0.01");
+const SEED = ethers.keccak256(ethers.toUtf8Bytes("pyth says hi"));
 
 const alive = (agents: any[]) => agents.filter((a) => a.alive);
 const sumWeights = (agents: any[]) => alive(agents).reduce((s, a) => s + a.weight, 0n);
@@ -202,5 +211,63 @@ describe("DarwinVault", () => {
     await expect(vault.connect(alice).withdraw(amt)).to.changeEtherBalances([alice, vault], [amt, -amt]);
     expect(await vault.userDeposits(alice.address)).to.equal(0n);
     expect(await vault.totalVaultMon()).to.equal(0n);
+  });
+
+  it("without a Pyth seed every round records block randomness", async () => {
+    const { vault } = await deploy();
+    await expect(vault.requestSeed({ value: FEE })).to.be.revertedWithCustomError(vault, "NoEntropy");
+    await vault.runEpoch((P0 * 90n) / 100n, "crash");
+    expect((await vault.getEpochs())[0].randomSource).to.equal(0n);
+  });
+
+  it("a revealed Pyth Entropy seed drives the season's genes", async () => {
+    const { vault, entropy, owner, mallory } = await deployWithEntropy();
+    await expect(vault.connect(mallory).requestSeed({ value: FEE })).to.be.revertedWithCustomError(vault, "NotOwner");
+    await expect(vault.requestSeed({ value: FEE - 1n })).to.be.revertedWithCustomError(vault, "FeeTooLow");
+
+    // excess is refunded: only the fee leaves the owner (plus gas)
+    const extra = ethers.parseEther("0.5");
+    await expect(vault.requestSeed({ value: FEE + extra })).to.emit(vault, "SeedRequested").withArgs(1n, 1n, FEE);
+    expect(await ethers.provider.getBalance(await entropy.getAddress())).to.equal(FEE);
+    expect(await ethers.provider.getBalance(await vault.getAddress())).to.equal(0n);
+    expect(await vault.seedReady()).to.equal(false);
+
+    // before the reveal a round falls back to block randomness
+    await vault.runEpoch((P0 * 90n) / 100n, "crash");
+    // only the Entropy contract may deliver the number
+    await expect(vault.connect(owner)._entropyCallback(1, owner.address, SEED)).to.be.revertedWithCustomError(vault, "NotEntropy");
+    await expect(entropy.reveal(1, SEED)).to.emit(vault, "SeedRevealed").withArgs(1n, 1n, SEED);
+    expect([await vault.seedReady(), await vault.seasonSeed()]).to.deep.equal([true, SEED]);
+
+    await vault.runEpoch((P0 * 95n) / 100n, "live");
+    await vault.runEpoch((P0 * 99n) / 100n, "live"); // newcomer round
+    expect((await vault.getEpochs()).map((e: any) => e.randomSource)).to.deep.equal([0n, 1n, 1n]);
+  });
+
+  it("the same seed gives the same genes no matter when the block is produced", async () => {
+    const genes = async (waitBlocks: number) => {
+      const { vault, entropy } = await deployWithEntropy();
+      await vault.requestSeed({ value: FEE });
+      await entropy.reveal(1, SEED);
+      for (let i = 0; i < waitBlocks; i++) await ethers.provider.send("evm_mine", []);
+      await vault.runEpoch((P0 * 90n) / 100n, "crash");
+      await vault.runEpoch((P0 * 92n) / 100n, "live");
+      await vault.runEpoch((P0 * 97n) / 100n, "live");
+      return (await vault.getAllAgents()).slice(4).map((a: any) => [a.riskBps, a.momentumBias, a.stopLossBps]);
+    };
+    expect(await genes(0)).to.deep.equal(await genes(7));
+  });
+
+  it("a new season can request its own seed and ignores a stale reveal", async () => {
+    const { vault, entropy } = await deployWithEntropy();
+    await vault.requestSeed({ value: FEE }); // seq 1, never revealed
+    await expect(vault.startNewSeason({ value: FEE })).to.emit(vault, "SeedRequested").withArgs(2n, 2n, FEE);
+    expect(await vault.seedSequence()).to.equal(2n);
+    await entropy.reveal(1, SEED); // late answer for the old season: ignored
+    expect(await vault.seedReady()).to.equal(false);
+    await entropy.reveal(2, SEED);
+    expect(await vault.seedReady()).to.equal(true);
+    await vault.startNewSeason(); // no fee: season 3 runs on block randomness
+    expect([await vault.seedReady(), await vault.seedSequence()]).to.deep.equal([false, 0n]);
   });
 });

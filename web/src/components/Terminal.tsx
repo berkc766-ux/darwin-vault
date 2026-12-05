@@ -1,12 +1,15 @@
 "use client";
 
-import { ArrowUpRight, CheckCircle2, Dna, FastForward, Loader2, Minus, Plus, RotateCcw, Square, Sun, TrendingDown, TrendingUp } from "lucide-react";
+import { ArrowUpRight, CheckCircle2, Dna, FastForward, Fuel, LineChart, Loader2, Minus, Network, Plus, RotateCcw, Square, Sun, TreePalm, TrendingDown, TrendingUp } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { addressUrl, CONTRACT_ADDRESS, txUrl } from "@/lib/config";
+import { replaySeason } from "@/lib/evolution";
 import { nick, nickOf } from "@/lib/names";
 import { armorFee, epochPnl, seasonEpochs } from "@/lib/rounds";
-import type { AgentView, EpochResult, EpochView, PriceView, SeasonResult, StateView } from "@/lib/types";
+import type { AgentView, EpochResult, EpochView, OperatorView, PriceView, RandomnessView, SeasonResult, StateView } from "@/lib/types";
 import { CreatureAvatar, ratings, speciesHues } from "./Creature";
+import { Evolution } from "./Evolution";
+import { FamilyTree } from "./FamilyTree";
 import { Island, type Mode } from "./Island";
 import { WalletBar } from "./WalletBar";
 
@@ -47,6 +50,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
   const [latency, setLatency] = useState<Record<string, Latency>>({});
   const [batch, setBatch] = useState<Batch | null>(null);
   const [gens, setGens] = useState(5);
+  const [tab, setTab] = useState<"island" | "tree" | "charts">("island");
   const busyRef = useRef(false);
   const stopRef = useRef(false);
 
@@ -181,6 +185,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
     return m;
   }, [epochs, season, seasonStart]);
   const epochsDesc = useMemo(() => [...epochs].reverse(), [epochs]);
+  const replay = useMemo(() => (state ? replaySeason(season, state.agents, epochs, byId, aliveIds) : null), [state, season, epochs, byId, aliveIds]);
   const epoch = state?.summary.epoch ?? 0;
 
   const lastFinality =
@@ -204,6 +209,8 @@ export function Terminal({ initial }: { initial: StateView | null }) {
           <Pill label="Round" value={`${epoch - seasonStart}`} />
           <Pill label="Generation" value={`${state?.summary.maxGen ?? "—"}`} />
           <Pill label="Last confirm" value={lastFinality !== undefined ? `${lastFinality} ms` : "—"} accent={lastFinality !== undefined} />
+          {state?.operator && <GasPill op={state.operator} />}
+          {state && <DicePill r={state.randomness} />}
           <a
             href={addressUrl(CONTRACT_ADDRESS)}
             target="_blank"
@@ -227,7 +234,21 @@ export function Terminal({ initial }: { initial: StateView | null }) {
         <main className="grid min-h-0 flex-1 grid-cols-1 gap-px bg-line lg:grid-cols-[minmax(0,1fr)_400px]">
           {/* ───────────── left: the island + the four creatures */}
           <section className="flex min-h-[560px] flex-col bg-carbon lg:min-h-0">
-            <Island
+            <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line bg-panel px-2" role="tablist">
+              <Tab on={tab === "island"} onClick={() => setTab("island")} icon={<TreePalm className="h-3.5 w-3.5" />} label="Island" />
+              <Tab on={tab === "tree"} onClick={() => setTab("tree")} icon={<Network className="h-3.5 w-3.5" />} label="Family tree" />
+              <Tab on={tab === "charts"} onClick={() => setTab("charts")} icon={<LineChart className="h-3.5 w-3.5" />} label="Did evolution work?" />
+              {tab !== "island" && busy && (
+                <span className="ml-auto flex items-center gap-1.5 pr-2 text-[11.5px] text-muted">
+                  <Loader2 className="h-3 w-3 animate-spin" /> a round is running · see it on the Island tab
+                </span>
+              )}
+            </div>
+            {tab === "tree" && <FamilyTree replay={replay} byId={byId} hues={hues} season={season} />}
+            {tab === "charts" && <Evolution replay={replay} season={season} />}
+            {/* the island stays mounted (only hidden) so a round keeps playing while another tab is open */}
+            <div className={tab === "island" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+              <Island
               epochs={roundsThisSeason}
               aliveIds={aliveIds}
               byId={byId}
@@ -237,8 +258,9 @@ export function Terminal({ initial }: { initial: StateView | null }) {
               season={season}
               seasonStart={seasonStart}
               newcomerEvery={state.summary.newcomerEvery}
-            />
-            <div className="grid shrink-0 grid-cols-2 gap-2 border-t border-line bg-carbon p-2 md:grid-cols-4">
+              />
+            </div>
+            <div className={`grid shrink-0 grid-cols-2 gap-2 border-t border-line bg-carbon p-2 md:grid-cols-4 ${tab === "island" ? "" : "hidden"}`}>
               {aliveIds.map((id) => {
                 const a = byId.get(id);
                 return a ? <CreatureCard key={a.id} agent={a} byId={byId} hue={hues.get(a.id) ?? 200} isNew={a.origin !== 0 && epoch > 0 && a.bornEpoch === epoch} epoch={epoch} /> : null;
@@ -371,6 +393,60 @@ export function Terminal({ initial }: { initial: StateView | null }) {
 
 // ───────────────────────────────────────────── pieces
 
+function Tab({ on, onClick, icon, label }: { on: boolean; onClick: () => void; icon: React.ReactNode; label: string }) {
+  return (
+    <button
+      role="tab"
+      aria-selected={on}
+      onClick={onClick}
+      className={`flex h-7 items-center gap-1.5 rounded-md px-3 text-[12.5px] font-semibold transition-colors ${on ? "bg-raise text-ink" : "text-muted hover:text-ink"}`}
+    >
+      {icon} {label}
+    </button>
+  );
+}
+
+/** The operator wallet pays every round's gas: show how many rounds it can still afford. */
+function GasPill({ op }: { op: OperatorView }) {
+  const left = op.roundCostMon ? Math.floor(op.balanceMon / op.roundCostMon) : null;
+  const cls = left === null ? "text-ink" : left < 5 ? "text-neg" : left < 15 ? "text-warn" : "text-pos";
+  return (
+    <a
+      href={addressUrl(op.address)}
+      target="_blank"
+      rel="noreferrer"
+      className={`flex h-7 items-center gap-1.5 rounded-full border px-3 text-[11.5px] ${left !== null && left < 5 ? "border-neg/60 bg-neg/10" : "border-line"}`}
+      title={`Operator wallet ${op.address} signs every round and pays its gas.${op.roundCostMon ? ` The last round cost ${op.roundCostMon.toFixed(4)} MON.` : ""}`}
+    >
+      <Fuel className={`h-3.5 w-3.5 ${cls}`} />
+      <span className="text-muted">Gas</span>
+      <span className={`num font-bold ${cls}`}>
+        {op.balanceMon.toFixed(2)} MON{left !== null && ` · ~${left} rounds`}
+      </span>
+    </a>
+  );
+}
+
+/** Where the baby genes' randomness comes from this season. */
+function DicePill({ r }: { r: RandomnessView }) {
+  const on = r.entropy !== "0x0000000000000000000000000000000000000000";
+  const text = !on || !r.seedSequence ? "block data" : r.seedReady ? `Pyth #${r.seedSequence}` : "Pyth: waiting…";
+  const title = !on
+    ? "This contract has no Pyth Entropy: genes use block randomness"
+    : !r.seedSequence
+      ? "No Pyth seed this season: genes use block randomness"
+      : r.seedReady
+        ? `This season's genes come from Pyth Entropy request #${r.seedSequence}: seed ${r.seasonSeed}. Nobody, not even the operator, could choose it.`
+        : `Pyth Entropy request #${r.seedSequence} sent; the seed arrives in about a block`;
+  return (
+    <a href={on ? addressUrl(r.entropy) : undefined} target="_blank" rel="noreferrer" title={title} className="flex h-7 items-center gap-1.5 rounded-full border border-line px-3 text-[11.5px]">
+      <span>🎲</span>
+      <span className="text-muted">Dice</span>
+      <span className={`num font-bold ${r.seedReady ? "text-pos" : "text-ink"}`}>{text}</span>
+    </a>
+  );
+}
+
 function Pill({ label, value, accent }: { label: string; value: string; accent?: boolean }) {
   return (
     <div className="flex h-7 items-center gap-1.5 rounded-full border border-line px-3 text-[11.5px]">
@@ -451,17 +527,17 @@ function CreatureCard({ agent: a, byId, hue, isNew, epoch }: { agent: AgentView;
       </div>
 
       <div className="space-y-1">
-        <StatBar label="Risk" value={r.aggression} color="#ff9466" title={`Bets ${(a.riskBps / 100).toFixed(1)}% of its money each round`} />
+        <StatBar label="Risk" value={r.aggression} color="#e76624" title={`Bets ${(a.riskBps / 100).toFixed(1)}% of its money each round`} />
         <StatBar
           label="Speed"
           value={r.pace}
-          color="#5ec8ff"
+          color="#338ced"
           title={a.momentumBias >= 0 ? `Follows the trend (${a.momentumBias})` : `Bets against the trend (${a.momentumBias})`}
         />
         <StatBar
           label="Armor"
           value={r.shield}
-          color="#b79cff"
+          color="#00a888"
           title={`Never loses more than ${(a.stopLossBps / 100).toFixed(1)}% in a round · this insurance costs ${(armorFee(a.stopLossBps) / 100).toFixed(2)}% every round`}
         />
       </div>
@@ -580,7 +656,9 @@ function Feedback({
           Season {seasonResult.season} started on Monad in <span className="num">{seasonResult.latencyMs} ms</span>
         </div>
         <div className="flex items-center gap-2 text-[11.5px] text-muted">
-          <span className="truncate">The 4 original creatures are back</span>
+          <span className="truncate">
+            The 4 original creatures are back{seasonResult.seedSequence ? ` · 🎲 Pyth dice #${seasonResult.seedSequence} requested` : ""}
+          </span>
           <TxLink hash={seasonResult.txHash} />
         </div>
       </div>
@@ -619,6 +697,12 @@ function HistoryRow({ e, round, byId, lat, fresh }: { e: EpochView; round: numbe
         </span>
         <span>{MODE_ICON[e.triggerType] ?? "🌤"}</span>
         <span className={`num ${tone(e.priceDeltaBps)}`}>ETH {pct(e.priceDeltaBps, 2)}</span>
+        <span
+          className={`text-[11px] ${e.randomSource === 1 ? "" : "opacity-40 grayscale"}`}
+          title={e.randomSource === 1 ? "Baby genes drawn from the season's Pyth Entropy random seed" : "Baby genes drawn from block data (Pyth seed not revealed yet)"}
+        >
+          🎲
+        </span>
         <span className="ml-auto flex items-center gap-2">
           {lat && <span className="num text-[11px] text-pos">{lat.latencyMs} ms</span>}
           {e.txHash ? <TxLink hash={e.txHash} label={short(e.txHash)} /> : <span className="num text-[11px] text-dim">tx —</span>}

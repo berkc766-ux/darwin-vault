@@ -68,19 +68,19 @@ export function operator() {
 
 export type Sent = { receipt: TransactionReceipt; hash: Hex; latencyMs: number; usedSyncRpc: boolean };
 
-/** Sign `data` to the vault as the operator and wait for its receipt. Throws TxError with a readable message. */
-export async function sendOperatorTx(data: Hex): Promise<Sent> {
+/** Sign `data` (+ `value` wei) to the vault as the operator and wait for its receipt. Throws TxError with a readable message. */
+export async function sendOperatorTx(data: Hex, value = 0n): Promise<Sent> {
   const { account, wallet } = operator();
   try {
     // Build + sign locally (safe to retry wholesale: nothing is broadcast yet).
     const { serializedTransaction, maxCost, balance } = await withRetry("prepare", async () => {
       const [prepared, balance] = await Promise.all([
-        wallet.prepareTransactionRequest({ account, to: CONTRACT_ADDRESS, data, chain: monadTestnet }),
+        wallet.prepareTransactionRequest({ account, to: CONTRACT_ADDRESS, data, value, chain: monadTestnet }),
         publicClient.getBalance({ address: account.address }),
       ]);
       const gas = prepared.gas + GAS_HEADROOM;
       const serializedTransaction = await wallet.signTransaction({ ...prepared, gas });
-      const maxCost = gas * (prepared.maxFeePerGas ?? prepared.gasPrice ?? 0n);
+      const maxCost = gas * (prepared.maxFeePerGas ?? prepared.gasPrice ?? 0n) + value;
       return { serializedTransaction, maxCost, balance };
     });
     // The node rejects an underfunded tx with a bare -32000 ("Missing or invalid parameters").
