@@ -18,5 +18,8 @@ export const monadTestnet = defineChain({
   testnet: true,
 });
 
+/** Visitors may start one round per this many seconds; the admin key has no limit. */
+export const ROUND_COOLDOWN_S = 30;
+
 export const txUrl = (hash: string) => `${EXPLORER_URL}/tx/${hash}`;
 export const addressUrl = (addr: string) => `${EXPLORER_URL}/address/${addr}`;

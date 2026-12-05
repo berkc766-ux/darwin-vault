@@ -4,6 +4,7 @@ import { darwinVaultAbi } from "@/lib/abi";
 import { publicClient } from "@/lib/chain.server";
 import { CONTRACT_ADDRESS, txUrl } from "@/lib/config";
 import { invalidateState } from "@/lib/state.server";
+import { adminConfigured, isAdmin } from "@/lib/admin.server";
 import { describeError, sendOperatorTx, TxError, withRetry } from "@/lib/tx.server";
 import type { SeasonResult } from "@/lib/types";
 
@@ -16,7 +17,11 @@ const entropyAbi = parseAbi(["function getFeeV2() view returns (uint128)"]);
  * Start a new season on-chain: retire the current pool, re-seed the 4 founders and, in the same
  * transaction, pay Pyth Entropy for the new season's random seed (revealed ≈1 block later).
  */
-export async function POST() {
+export async function POST(req: Request) {
+  if (!isAdmin(req)) {
+    const error = adminConfigured() ? "Only the admin can start a new season" : "ADMIN_SECRET is not set on the server";
+    return NextResponse.json({ error, code: "ADMIN_ONLY" }, { status: 403 });
+  }
   try {
     const fee = await withRetry("entropy fee", async () => {
       const entropy = await publicClient.readContract({

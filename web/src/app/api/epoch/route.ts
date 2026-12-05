@@ -2,9 +2,10 @@ import { NextResponse } from "next/server";
 import { encodeFunctionData, parseEventLogs } from "viem";
 import { darwinVaultAbi } from "@/lib/abi";
 import { publicClient } from "@/lib/chain.server";
-import { CONTRACT_ADDRESS, txUrl } from "@/lib/config";
+import { CONTRACT_ADDRESS, ROUND_COOLDOWN_S, txUrl } from "@/lib/config";
 import { fetchEthPrice } from "@/lib/price";
 import { invalidateState } from "@/lib/state.server";
+import { cooldownLeft, isAdmin, markAccepted } from "@/lib/admin.server";
 import { describeError, sendOperatorTx, TxError, withRetry } from "@/lib/tx.server";
 import type { EpochResult } from "@/lib/types";
 
@@ -20,6 +21,18 @@ export async function POST(req: Request) {
   if (!mode) return NextResponse.json({ error: "mode must be live | crash | rally" }, { status: 400 });
 
   try {
+    // 0. Visitors share one round every ROUND_COOLDOWN_S seconds; the admin key skips the wait.
+    if (!isAdmin(req)) {
+      const wait = await cooldownLeft();
+      if (wait > 0) {
+        return NextResponse.json(
+          { error: `Next round in ${wait}s: visitors can start one round every ${ROUND_COOLDOWN_S}s`, code: "COOLDOWN", retryAfter: wait },
+          { status: 429, headers: { "Retry-After": String(wait) } },
+        );
+      }
+      markAccepted();
+    }
+
     // 1. The round's new price: live spot, or the last on-chain price ±shock.
     const { newPrice, priceSource } = await withRetry("price", async () => {
       const [lastPrice, spot] = await Promise.all([

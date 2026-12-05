@@ -55,6 +55,9 @@ The operator signs `runEpoch` and submits it with **`eth_sendRawTransactionSync`
   src/app/api/state          GET  getSummary + getAllAgents + getEpochs + season + randomness from chain
                              (+ tx hash per epoch, operator balance and the measured cost of the last round)
   src/lib/tx.server.ts       shared sign → balance check → sync send → fallback path, readable errors
+  src/lib/admin.server.ts    admin password check (x-admin-key) and the visitor cooldown, timed from the
+                             last round's on-chain timestamp so every server instance agrees
+  src/app/api/admin          POST checks an admin password without spending anything
   src/lib/rounds.ts          exact replay of any round of the current season from chain data
   src/lib/evolution.ts       forward replay of a season: historical vault shares, $1,000 vs HODL, DNA averages,
                              family lines, and a check against the live on-chain shares
@@ -110,11 +113,12 @@ npm run dev                       # http://localhost:3000
 | `NEXT_PUBLIC_CONTRACT_ADDRESS` | Deployed DarwinVault (defaults to the live v3 address above; leave it unset on Vercel) |
 | `PYTH_ENTROPY_ADDRESS` | Deploy script only: Pyth Entropy contract (defaults to Monad Testnet's `0x825c…3c07`) |
 | `OPERATOR_PRIVATE_KEY` | Server-only key that signs `runEpoch`. Never exposed to the browser, never committed. |
+| `ADMIN_SECRET` | Server-only admin password. With it (🔒 Admin button) there is no round cooldown, and fast-forward and new seasons unlock. Without it visitors get one round per 30 s and no seasons. |
 
 ### Deploy to Vercel
 
 1. Import the repo and set **Root Directory = `web`**.
-2. Add `OPERATOR_PRIVATE_KEY` as an environment variable. The public vars default to the live deployment.
+2. Add `OPERATOR_PRIVATE_KEY` and `ADMIN_SECRET` as environment variables. The public vars default to the live deployment.
 3. Deploy.
 
 ## 90-second demo

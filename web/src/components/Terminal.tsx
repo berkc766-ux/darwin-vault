@@ -1,8 +1,8 @@
 "use client";
 
-import { ArrowUpRight, CheckCircle2, Dna, FastForward, Fuel, LineChart, Loader2, Minus, Network, Plus, RotateCcw, Square, Sun, TreePalm, TrendingDown, TrendingUp } from "lucide-react";
+import { ArrowUpRight, CheckCircle2, Lock, LockOpen, Dna, FastForward, Fuel, LineChart, Loader2, Minus, Network, Plus, RotateCcw, Square, Sun, TreePalm, TrendingDown, TrendingUp } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { addressUrl, CONTRACT_ADDRESS, txUrl } from "@/lib/config";
+import { addressUrl, CONTRACT_ADDRESS, ROUND_COOLDOWN_S, txUrl } from "@/lib/config";
 import { replaySeason } from "@/lib/evolution";
 import { nick, nickOf } from "@/lib/names";
 import { armorFee, epochPnl, seasonEpochs } from "@/lib/rounds";
@@ -24,6 +24,7 @@ const tone = (n: number) => (n > 0 ? "text-pos" : n < 0 ? "text-neg" : "text-mut
 const MODE_ICON: Record<string, string> = { crash: "⛈", rally: "☀️", live: "🌤" };
 
 const LAT_KEY = "darwinvault.latency.v1";
+const ADMIN_KEY = "darwinvault.admin.v1";
 const loadLatency = (): Record<string, Latency> => {
   try {
     return JSON.parse(localStorage.getItem(LAT_KEY) || "{}");
@@ -56,6 +57,37 @@ export function Terminal({ initial }: { initial: StateView | null }) {
 
   useEffect(() => setLatency(loadLatency()), []);
 
+  // Admin: the password unlocks unlimited rounds and new seasons. Visitors share one round per cooldown.
+  const [adminKey, setAdminKey] = useState<string | null>(null);
+  const [nowS, setNowS] = useState(0);
+  useEffect(() => {
+    setAdminKey(localStorage.getItem(ADMIN_KEY));
+    const tick = () => setNowS(Date.now() / 1000);
+    tick();
+    const t = setInterval(tick, 1000);
+    return () => clearInterval(t);
+  }, []);
+  const authHeaders = (): Record<string, string> => (adminKey ? { "x-admin-key": adminKey } : {});
+
+  async function toggleAdmin() {
+    if (adminKey) {
+      localStorage.removeItem(ADMIN_KEY);
+      setAdminKey(null);
+      return;
+    }
+    const key = window.prompt("Admin password");
+    if (!key) return;
+    const r = await fetch("/api/admin", { method: "POST", headers: { "x-admin-key": key } });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      setError(j.error || `HTTP ${r.status}`);
+      return;
+    }
+    localStorage.setItem(ADMIN_KEY, key);
+    setAdminKey(key);
+    setError(null);
+  }
+
   const refresh = useCallback(async () => {
     try {
       const r = await fetch("/api/state", { cache: "no-store" });
@@ -82,7 +114,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
   async function requestEpoch(mode: Mode): Promise<EpochResult> {
     const r = await fetch("/api/epoch", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...authHeaders() },
       body: JSON.stringify({ mode }),
     });
     const j = await r.json().catch(() => ({}));
@@ -109,7 +141,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
     setError(null);
     setBatch(null);
     try {
-      const r = await fetch("/api/season", { method: "POST" });
+      const r = await fetch("/api/season", { method: "POST", headers: authHeaders() });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
       await refresh();
@@ -177,6 +209,10 @@ export function Terminal({ initial }: { initial: StateView | null }) {
   const seasonStart = state?.summary.seasonStartEpoch ?? 0;
   const roundsThisSeason = useMemo(() => seasonEpochs(epochs, seasonStart), [epochs, seasonStart]);
   const locked = !!busy || resetting;
+  const isAdmin = !!adminKey;
+  const lastRoundAt = state?.epochs.at(-1)?.timestamp ?? 0;
+  const wait = isAdmin || !nowS ? 0 : Math.max(0, Math.ceil(lastRoundAt + ROUND_COOLDOWN_S - nowS));
+  const marketLocked = locked || wait > 0;
   // Round numbers restart every season: round = epochId − (epoch the season started at).
   const seasonStarts = useMemo(() => {
     const m = new Map<number, number>();
@@ -281,29 +317,29 @@ export function Terminal({ initial }: { initial: StateView | null }) {
               <div className="grid grid-cols-3 gap-2">
                 <MarketButton
                   onClick={() => trigger("crash")}
-                  disabled={locked}
+                  disabled={marketLocked}
                   loading={busy === "crash"}
                   icon={<TrendingDown className="h-5 w-5" />}
                   title="Crash it"
-                  sub="ETH −10%"
+                  sub={wait ? `next round in ${wait}s` : "ETH −10%"}
                   cls="border-neg/70 text-neg hover:bg-neg/10"
                 />
                 <MarketButton
                   onClick={() => trigger("live")}
-                  disabled={locked}
+                  disabled={marketLocked}
                   loading={busy === "live"}
                   icon={<Sun className="h-5 w-5" />}
                   title="Real price"
-                  sub="live ETH move"
+                  sub={wait ? `next round in ${wait}s` : "live ETH move"}
                   cls="border-ink/60 text-ink hover:bg-ink/10"
                 />
                 <MarketButton
                   onClick={() => trigger("rally")}
-                  disabled={locked}
+                  disabled={marketLocked}
                   loading={busy === "rally"}
                   icon={<TrendingUp className="h-5 w-5" />}
                   title="Pump it"
-                  sub="ETH +12%"
+                  sub={wait ? `next round in ${wait}s` : "ETH +12%"}
                   cls="border-pos/70 text-pos hover:bg-pos/10"
                 />
               </div>
@@ -319,16 +355,17 @@ export function Terminal({ initial }: { initial: StateView | null }) {
                 ) : (
                   <button
                     onClick={runBatch}
-                    disabled={locked}
+                    disabled={locked || !isAdmin}
+                    title={isAdmin ? undefined : "Fast-forward is for the admin, so visitors can't drain the gas wallet"}
                     className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-ink text-[13px] font-bold text-carbon transition-opacity hover:opacity-90 disabled:opacity-40"
                   >
-                    <FastForward className="h-4 w-4" /> Fast-forward {clampGens(gens)} rounds
+                    <FastForward className="h-4 w-4" /> {isAdmin ? `Fast-forward ${clampGens(gens)} rounds` : "Fast-forward · admin only"}
                   </button>
                 )}
                 <div className="flex items-center rounded-lg border border-line">
                   <button
                     onClick={() => setGens((g) => clampGens(g - 1))}
-                    disabled={locked || gens <= 1}
+                    disabled={locked || !isAdmin || gens <= 1}
                     aria-label="Fewer rounds"
                     className="flex h-full w-8 items-center justify-center text-muted hover:text-ink disabled:opacity-30"
                   >
@@ -339,14 +376,14 @@ export function Terminal({ initial }: { initial: StateView | null }) {
                     min={1}
                     max={10}
                     value={gens}
-                    disabled={locked}
+                    disabled={locked || !isAdmin}
                     onChange={(e) => setGens(clampGens(e.target.valueAsNumber))}
                     aria-label="Rounds to fast-forward"
                     className="num h-full w-8 bg-transparent text-center text-sm font-bold text-ink outline-none [appearance:textfield] disabled:opacity-50 [&::-webkit-inner-spin-button]:appearance-none"
                   />
                   <button
                     onClick={() => setGens((g) => clampGens(g + 1))}
-                    disabled={locked || gens >= 10}
+                    disabled={locked || !isAdmin || gens >= 10}
                     aria-label="More rounds"
                     className="flex h-full w-8 items-center justify-center text-muted hover:text-ink disabled:opacity-30"
                   >
@@ -357,15 +394,26 @@ export function Terminal({ initial }: { initial: StateView | null }) {
 
               <Feedback busy={busy} result={result} error={error} batch={batch} byId={byId} seasonStart={seasonStart} resetting={resetting} seasonResult={seasonResult} />
 
-              <button
-                onClick={newSeason}
-                disabled={locked}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-line py-1.5 text-[12px] text-muted transition-colors hover:border-muted hover:text-ink disabled:opacity-40"
-                title="Calls startNewSeason() on-chain: the current pool retires and the 4 founders return"
-              >
-                {resetting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
-                New season · bring back the 4 original creatures
-              </button>
+              <div className="flex gap-2">
+                <button
+                  onClick={newSeason}
+                  disabled={locked || !isAdmin}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-line py-1.5 text-[12px] text-muted transition-colors hover:border-muted hover:text-ink disabled:opacity-40"
+                  title="Calls startNewSeason() on-chain: the current pool retires and the 4 founders return"
+                >
+                  {resetting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+                  {isAdmin ? "New season · bring back the 4 original creatures" : "New season · admin only"}
+                </button>
+                <button
+                  onClick={toggleAdmin}
+                  disabled={locked}
+                  className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] transition-colors disabled:opacity-40 ${isAdmin ? "border-pos/60 text-pos hover:bg-pos/10" : "border-line text-muted hover:border-muted hover:text-ink"}`}
+                  title={isAdmin ? "Admin unlocked on this browser: no cooldown, fast-forward and new seasons. Click to lock." : `Visitors can start one round every ${ROUND_COOLDOWN_S}s. Enter the admin password for no limit.`}
+                >
+                  {isAdmin ? <LockOpen className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+                  Admin
+                </button>
+              </div>
             </div>
 
             <div className="flex h-9 shrink-0 items-center border-b border-line px-4">
