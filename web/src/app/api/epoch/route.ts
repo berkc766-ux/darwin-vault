@@ -5,6 +5,7 @@ import { darwinVaultAbi } from "@/lib/abi";
 import { CONTRACT_ADDRESS, monadTestnet, RPC_URL, txUrl } from "@/lib/config";
 import { publicClient } from "@/lib/chain.server";
 import { fetchEthPrice } from "@/lib/price";
+import { invalidateState } from "@/lib/state.server";
 import type { EpochResult } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -12,6 +13,31 @@ export const maxDuration = 30;
 
 const MODES = ["live", "crash", "rally"] as const;
 type Mode = (typeof MODES)[number];
+
+const TRANSIENT = /HTTP request failed|fetch failed|timed? ?out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|socket|network|rate limit|429|502|503|504/i;
+const RATE_LIMITED = /rate limit|Status: 429|status: 429|\b429\b/i;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Run fn; on a transient RPC/network error, back off 300 ms and retry once.
+ * HTTP 429 (the public RPC's per-IP limit) gets a few more backed-off attempts —
+ * every caller here is idempotent (pre-broadcast, or re-sending the same signed tx).
+ */
+async function withRetry<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  const rateLimitBackoff = [300, 700, 1500];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      const text = `${(e as Error)?.name ?? ""} ${String(e)} ${(e as { details?: string })?.details ?? ""}`;
+      const limited = RATE_LIMITED.test(text);
+      const delay = limited ? rateLimitBackoff[attempt] : attempt === 0 && TRANSIENT.test(text) ? 300 : undefined;
+      if (delay === undefined) throw e;
+      console.warn(`[epoch] ${limited ? "rate-limited" : "transient error"} during ${label}, retry ${attempt + 1} in ${delay}ms`);
+      await sleep(delay);
+    }
+  }
+}
 
 export async function POST(req: Request) {
   const body = (await req.json().catch(() => ({}))) as { mode?: string };
@@ -24,50 +50,57 @@ export async function POST(req: Request) {
   const wallet = createWalletClient({ account, chain: monadTestnet, transport: http(RPC_URL) });
 
   try {
-    // 1. Price: real spot for "live"; stress scenarios move the last on-chain price.
-    const [lastPrice, spot] = await Promise.all([
-      publicClient.readContract({ address: CONTRACT_ADDRESS, abi: darwinVaultAbi, functionName: "lastPriceUsd8" }),
-      fetchEthPrice().catch(() => null),
-    ]);
-    let newPrice: bigint;
-    let priceSource: string;
-    if (mode === "live") {
-      if (!spot) return NextResponse.json({ error: "Live price feed unavailable" }, { status: 502 });
-      newPrice = BigInt(spot.priceUsd8);
-      priceSource = `${spot.source} spot`;
-    } else if (mode === "crash") {
-      newPrice = (lastPrice * 90n) / 100n;
-      priceSource = "last on-chain price × 0.90";
-    } else {
-      newPrice = (lastPrice * 112n) / 100n;
-      priceSource = "last on-chain price × 1.12";
-    }
-
-    // 2. Build + sign locally so the send itself is a single RPC round-trip.
-    const data = encodeFunctionData({ abi: darwinVaultAbi, functionName: "runEpoch", args: [newPrice, mode] });
-    const prepared = await wallet.prepareTransactionRequest({ account, to: CONTRACT_ADDRESS, data, chain: monadTestnet });
-    // Small headroom: the child's name length (digits in id/gen) can shift gas slightly.
-    const serializedTransaction = await wallet.signTransaction({ ...prepared, gas: (prepared.gas * 115n) / 100n });
+    // 1+2. Price, then build + sign locally so the send itself is a single RPC round-trip.
+    // Nothing has been broadcast yet, so a transient failure here is safe to retry wholesale.
+    const { newPrice, priceSource, serializedTransaction } = await withRetry("prepare", async () => {
+      const [lastPrice, spot] = await Promise.all([
+        publicClient.readContract({ address: CONTRACT_ADDRESS, abi: darwinVaultAbi, functionName: "lastPriceUsd8" }),
+        fetchEthPrice().catch(() => null),
+      ]);
+      let newPrice: bigint;
+      let priceSource: string;
+      if (mode === "live") {
+        if (!spot) throw new Error("Live price feed unavailable");
+        newPrice = BigInt(spot.priceUsd8);
+        priceSource = `${spot.source} spot`;
+      } else if (mode === "crash") {
+        newPrice = (lastPrice * 90n) / 100n;
+        priceSource = "last on-chain price × 0.90";
+      } else {
+        newPrice = (lastPrice * 112n) / 100n;
+        priceSource = "last on-chain price × 1.12";
+      }
+      const data = encodeFunctionData({ abi: darwinVaultAbi, functionName: "runEpoch", args: [newPrice, mode] });
+      const prepared = await wallet.prepareTransactionRequest({ account, to: CONTRACT_ADDRESS, data, chain: monadTestnet });
+      // Small headroom: the child's name length (digits in id/gen) can shift gas slightly.
+      const serializedTransaction = await wallet.signTransaction({ ...prepared, gas: (prepared.gas * 115n) / 100n });
+      return { newPrice, priceSource, serializedTransaction };
+    });
     const hash = keccak256(serializedTransaction);
 
     // 3. Send. Prefer eth_sendRawTransactionSync (EIP-7966): receipt in the same round-trip.
+    // Every retry below re-broadcasts the SAME signed tx (same nonce, same hash), so it can
+    // never produce a second epoch — at worst the node answers "already known".
     const t0 = Date.now();
     let receipt: TransactionReceipt;
     let usedSyncRpc = false;
     try {
-      receipt = await publicClient.sendRawTransactionSync({ serializedTransaction, timeout: 10_000 });
+      receipt = await withRetry("sync send", () => publicClient.sendRawTransactionSync({ serializedTransaction, timeout: 10_000 }));
       usedSyncRpc = true;
     } catch (syncErr) {
-      console.warn("[epoch] eth_sendRawTransactionSync unavailable, falling back:", String(syncErr).slice(0, 400));
-      try {
-        await publicClient.sendRawTransaction({ serializedTransaction });
-      } catch (e) {
-        // The sync call may already have landed the tx in the mempool.
-        if (!/known|already|nonce too low/i.test(String(e))) throw e;
-      }
-      receipt = await publicClient.waitForTransactionReceipt({ hash, pollingInterval: 150, timeout: 30_000 });
+      console.warn("[epoch] eth_sendRawTransactionSync failed, falling back:", String(syncErr).slice(0, 400));
+      receipt = await withRetry("send", async () => {
+        try {
+          await publicClient.sendRawTransaction({ serializedTransaction });
+        } catch (e) {
+          // The sync call (or a previous attempt) may already have landed the tx.
+          if (!/known|already|nonce too low/i.test(String(e))) throw e;
+        }
+        return publicClient.waitForTransactionReceipt({ hash, pollingInterval: 150, timeout: 30_000 });
+      });
     }
     const latencyMs = Date.now() - t0;
+    invalidateState(); // next /api/state read must include this epoch
 
     if (receipt.status !== "success") {
       return NextResponse.json({ error: "runEpoch reverted", txHash: hash, explorerUrl: txUrl(hash) }, { status: 500 });

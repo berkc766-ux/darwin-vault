@@ -1,6 +1,6 @@
 "use client";
 
-import { Activity, ArrowUpRight, Dna, Loader2, Skull, TrendingDown, TrendingUp, Zap } from "lucide-react";
+import { Activity, ArrowUpRight, Dna, Loader2, Repeat, Skull, Square, TrendingDown, TrendingUp, Zap } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { addressUrl, CONTRACT_ADDRESS, txUrl } from "@/lib/config";
 import type { AgentView, EpochResult, EpochView, PriceView, StateView } from "@/lib/types";
@@ -26,6 +26,11 @@ const loadLatency = (): Record<string, Latency> => {
   }
 };
 
+type Batch = { running: boolean; total: number; done: number; latencies: number[]; wallMs: number; stopped: boolean };
+const SHOCK_CYCLE: Mode[] = ["crash", "rally", "live", "rally", "crash", "live"];
+const clampGens = (n: number) => Math.min(10, Math.max(1, Math.round(Number.isFinite(n) ? n : 5)));
+const sum = (xs: number[]) => xs.reduce((s, x) => s + x, 0);
+
 // ───────────────────────────────────────────── root
 
 export function Terminal({ initial }: { initial: StateView | null }) {
@@ -37,7 +42,10 @@ export function Terminal({ initial }: { initial: StateView | null }) {
   const [error, setError] = useState<string | null>(null);
   const [latency, setLatency] = useState<Record<string, Latency>>({});
   const [now, setNow] = useState(() => Date.now());
+  const [batch, setBatch] = useState<Batch | null>(null);
+  const [gens, setGens] = useState(5);
   const busyRef = useRef(false);
+  const stopRef = useRef(false);
 
   useEffect(() => setLatency(loadLatency()), []);
 
@@ -67,29 +75,66 @@ export function Terminal({ initial }: { initial: StateView | null }) {
     return () => [p, s, t].forEach(clearInterval);
   }, [initial, refresh, refreshPrice]);
 
+  /** One real runEpoch tx via the API; refreshes chain state before publishing the result. */
+  async function requestEpoch(mode: Mode): Promise<EpochResult> {
+    const r = await fetch("/api/epoch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    const res = j as EpochResult;
+    setLatency((prev) => {
+      const next = { ...prev, [res.txHash.toLowerCase()]: { latencyMs: res.latencyMs, usedSyncRpc: res.usedSyncRpc } };
+      localStorage.setItem(LAT_KEY, JSON.stringify(next));
+      return next;
+    });
+    await refresh(); // so the new child's name is known when the result renders
+    setResult(res);
+    return res;
+  }
+
+  const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
   async function trigger(mode: Mode) {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(mode);
     setError(null);
+    setBatch(null);
     try {
-      const r = await fetch("/api/epoch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode }),
-      });
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
-      const res = j as EpochResult;
-      setResult(res);
-      setLatency((prev) => {
-        const next = { ...prev, [res.txHash.toLowerCase()]: { latencyMs: res.latencyMs, usedSyncRpc: res.usedSyncRpc } };
-        localStorage.setItem(LAT_KEY, JSON.stringify(next));
-        return next;
-      });
-      await refresh();
+      await requestEpoch(mode);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errText(e));
+    } finally {
+      busyRef.current = false;
+      setBusy(null);
+    }
+  }
+
+  /** N sequential real epochs, cycling crash → rally → live shocks so DNA has to adapt. */
+  async function runBatch() {
+    if (busyRef.current) return;
+    const n = clampGens(gens);
+    busyRef.current = true;
+    stopRef.current = false;
+    setError(null);
+    const lat: number[] = [];
+    const wallStart = performance.now();
+    setBatch({ running: true, total: n, done: 0, latencies: [], wallMs: 0, stopped: false });
+    try {
+      for (let i = 0; i < n && !stopRef.current; i++) {
+        const mode = SHOCK_CYCLE[i % SHOCK_CYCLE.length];
+        setBusy(mode);
+        const res = await requestEpoch(mode);
+        lat.push(res.latencyMs);
+        setBatch((b) => b && { ...b, done: i + 1, latencies: [...lat], wallMs: performance.now() - wallStart });
+      }
+      setBatch((b) => b && { ...b, running: false, stopped: b.done < b.total, wallMs: performance.now() - wallStart });
+    } catch (e) {
+      setError(errText(e));
+      setBatch((b) => b && { ...b, running: false, stopped: true, wallMs: performance.now() - wallStart });
     } finally {
       busyRef.current = false;
       setBusy(null);
@@ -121,7 +166,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
         <div className="flex flex-wrap items-center gap-1.5">
           <Pill label="GEN" value={`#${state?.summary.maxGen ?? "—"}`} />
           <Pill label="EPOCH" value={`#${epoch}`} />
-          <Pill label="LAST FINALITY" value={lastFinality !== undefined ? `${lastFinality}ms` : "—"} accent={lastFinality !== undefined} />
+          <Pill label="LAST FINALITY" value={lastFinality !== undefined ? `${lastFinality} ms` : "—"} accent={lastFinality !== undefined} />
           <Pill label="VAULT TVL" value={`${state ? Number(state.summary.totalMon).toLocaleString("en-US", { maximumFractionDigits: 4 }) : "—"} MON`} />
           <a
             href={addressUrl(CONTRACT_ADDRESS)}
@@ -168,7 +213,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
           {/* ───────────── right: controls + audit log */}
           <section className="flex min-h-0 flex-col bg-carbon">
             <SectionHead icon={<Zap className="h-3.5 w-3.5" />} title="DEMO CONTROLS" meta="1-CLICK · SIGNED SERVER-SIDE" />
-            <div className="space-y-3 border-b border-line bg-panel p-4">
+            <div className="space-y-2.5 border-b border-line bg-panel p-4">
               <PriceBlock price={price} priceAt={priceAt} now={now} lastOnChain={state.summary.lastPriceUsd} />
 
               <button
@@ -198,7 +243,39 @@ export function Terminal({ initial }: { initial: StateView | null }) {
                 </button>
               </div>
 
-              <Feedback busy={busy} result={result} error={error} byId={byId} />
+              <div className="flex h-9 items-stretch gap-2">
+                <div className="num flex items-center border border-line pl-2.5 text-[10px] tracking-wider text-muted">
+                  AUTO-EVOLVE
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={gens}
+                    disabled={!!busy}
+                    onChange={(e) => setGens(clampGens(e.target.valueAsNumber))}
+                    aria-label="Generations to evolve"
+                    className="num ml-2 h-full w-11 border-l border-line bg-carbon text-center text-sm font-bold text-ink outline-none focus:bg-raise disabled:opacity-50"
+                  />
+                </div>
+                {batch?.running ? (
+                  <button
+                    onClick={() => (stopRef.current = true)}
+                    className="num flex flex-1 items-center justify-center gap-2 border border-neg bg-neg/10 text-xs font-bold tracking-[0.16em] text-neg transition-colors hover:bg-neg/20"
+                  >
+                    <Square className="h-3 w-3 fill-current" /> [ STOP ]
+                  </button>
+                ) : (
+                  <button
+                    onClick={runBatch}
+                    disabled={!!busy}
+                    className="num flex flex-1 items-center justify-center gap-2 border border-ink text-xs font-bold tracking-[0.16em] text-ink transition-colors hover:bg-ink/10 disabled:opacity-40"
+                  >
+                    <Repeat className="h-3.5 w-3.5" /> [ RUN {clampGens(gens)} GENS ]
+                  </button>
+                )}
+              </div>
+
+              <Feedback busy={busy} result={result} error={error} byId={byId} batch={batch} />
             </div>
 
             <SectionHead icon={<Activity className="h-3.5 w-3.5" />} title="ON-CHAIN AUDIT LOG" meta={`${state.epochs.length} EPOCHS`} />
@@ -251,13 +328,23 @@ function AgentCard({ agent: a, byId, isNew }: { agent: AgentView; byId: Map<numb
         {isNew && <span className="num border border-pos bg-pos/10 px-1.5 py-px text-[10px] font-bold text-pos">NEW OFFSPRING</span>}
         <span className="num ml-auto text-[11px] text-dim">#{a.id}</span>
       </div>
-      <div className="num truncate text-[11px] text-muted">
+      <div className="num flex min-h-5 min-w-0 items-center gap-1.5 text-[11.5px] leading-5 text-muted">
         {a.parentA === 0 ? (
-          <span>GENESIS · SEEDED AT DEPLOY</span>
+          <span className="whitespace-nowrap">GENESIS · SEEDED AT DEPLOY</span>
         ) : (
-          <span>
-            #{a.parentA} {pa?.name} <span className="text-dim">×</span> #{a.parentB} {pb?.name} · born E#{a.bornEpoch}
-          </span>
+          <>
+            <span className="shrink-0 text-dim">PARENTS</span>
+            <span className="min-w-0 truncate">
+              <span className="text-ink/80">#{a.parentA}</span> {pa?.name}
+            </span>
+            <span className="shrink-0 text-dim">×</span>
+            <span className="min-w-0 truncate">
+              <span className="text-ink/80">#{a.parentB}</span> {pb?.name}
+            </span>
+            <span className="ml-auto shrink-0 whitespace-nowrap border border-line px-1.5 text-[10px] leading-4 text-muted">
+              BORN E#{a.bornEpoch}
+            </span>
+          </>
         )}
       </div>
 
@@ -379,39 +466,114 @@ function PriceBlock({ price, priceAt, now, lastOnChain }: { price: PriceView | n
   );
 }
 
-function Feedback({ busy, result, error, byId }: { busy: Mode | null; result: EpochResult | null; error: string | null; byId: Map<number, AgentView> }) {
-  if (busy)
+/** Plain-language outcome: "Epoch #12 (312 ms): Killed X → Spawned Y". */
+function EpochSentence({ r, byId }: { r: EpochResult; byId: Map<number, AgentView> }) {
+  return (
+    <div className="truncate text-[11.5px] leading-5 text-ink">
+      Epoch #{r.epoch} <span className="text-pos">({r.latencyMs} ms)</span>: Killed{" "}
+      <span className="font-bold text-neg">{byId.get(r.eliminatedId)?.name ?? `#${r.eliminatedId}`}</span> → Spawned{" "}
+      <span className="font-bold text-pos">{byId.get(r.spawnedId)?.name ?? `#${r.spawnedId}`}</span>
+    </div>
+  );
+}
+
+function TxLink({ r }: { r: EpochResult }) {
+  return (
+    <a href={r.explorerUrl} target="_blank" rel="noreferrer" className="ml-auto flex shrink-0 items-center gap-0.5 text-[11px] text-muted hover:text-ink">
+      {short(r.txHash)} <ArrowUpRight className="h-3 w-3" />
+    </a>
+  );
+}
+
+function Feedback({
+  busy,
+  result,
+  error,
+  byId,
+  batch,
+}: {
+  busy: Mode | null;
+  result: EpochResult | null;
+  error: string | null;
+  byId: Map<number, AgentView>;
+  batch: Batch | null;
+}) {
+  const box = "num flex h-[78px] flex-col justify-center gap-1 border px-3 text-xs";
+
+  if (batch?.running) {
+    const total = sum(batch.latencies);
+    const avg = batch.done ? Math.round(total / batch.done) : 0;
     return (
-      <div className="num flex h-[70px] items-center gap-2 border border-line px-3 text-xs text-muted">
-        <Loader2 className="h-3.5 w-3.5 animate-spin" /> signing runEpoch(&quot;{busy}&quot;) → eth_sendRawTransactionSync…
+      <div className={`${box} border-ink/60`}>
+        <div className="flex items-center gap-2 text-[11px] font-bold tracking-wider">
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-pos" />
+          <span className="truncate">
+            AUTO-EVOLVING {Math.min(batch.done + 1, batch.total)} / {batch.total}
+            <span className="font-normal text-muted">
+              {" "}· AVG {batch.done ? `${avg} ms` : "—"}/GEN · TOTAL {(total / 1000).toFixed(2)}s
+            </span>
+          </span>
+          {busy && <span className={`ml-auto shrink-0 border px-1 text-[9.5px] uppercase ${MODE_TONE[busy]}`}>{busy}</span>}
+        </div>
+        <div className="h-1 w-full bg-line">
+          <div className="h-full bg-pos transition-[width] duration-300" style={{ width: `${(batch.done / batch.total) * 100}%` }} />
+        </div>
+        {result && batch.done > 0 ? <EpochSentence r={result} byId={byId} /> : <div className="text-[11px] leading-5 text-muted">signing generation 1 → eth_sendRawTransactionSync…</div>}
       </div>
     );
+  }
   if (error)
     return (
-      <div className="num flex h-[70px] items-center border border-neg/60 px-3 text-xs break-all text-neg">
-        ✕ {error.slice(0, 180)}
+      <div className={`${box} border-neg/60 text-neg`}>
+        {batch?.stopped && (
+          <div className="text-[11px] font-bold">
+            AUTO-EVOLVE HALTED AT {batch.done} / {batch.total}
+          </div>
+        )}
+        <div className="line-clamp-2 break-all">✕ {error.slice(0, 180)}</div>
       </div>
     );
+  if (busy)
+    return (
+      <div className={`${box} border-line text-muted`}>
+        <div className="flex items-center gap-2">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" /> signing runEpoch(&quot;{busy}&quot;) → eth_sendRawTransactionSync…
+        </div>
+      </div>
+    );
+  if (batch && batch.done > 0 && result) {
+    const total = sum(batch.latencies);
+    return (
+      <div className={`${box} border-pos/60`}>
+        <div className="truncate text-[12.5px] font-bold text-pos">
+          {batch.stopped ? `STOPPED · ${batch.done}/${batch.total} · ` : ""}
+          {batch.done} generation{batch.done === 1 ? "" : "s"} evolved on-chain in {(total / 1000).toFixed(2)}s
+          <span className="font-normal text-muted"> (avg {Math.round(total / batch.done)} ms/tx)</span>
+        </div>
+        <EpochSentence r={result} byId={byId} />
+        <div className="flex items-center gap-2 text-[10px] text-dim">
+          <span className="truncate">wall clock {(batch.wallMs / 1000).toFixed(2)}s incl. state refresh · all txs on Monad Testnet</span>
+          <TxLink r={result} />
+        </div>
+      </div>
+    );
+  }
   if (!result)
     return (
-      <div className="num flex h-[70px] items-center border border-dashed border-line px-3 text-xs text-dim">
-        Awaiting trigger. Each click is a real Monad Testnet transaction.
-      </div>
+      <div className={`${box} border-dashed border-line text-dim`}>Awaiting trigger. Each click is a real Monad Testnet transaction.</div>
     );
   return (
-    <div className="num h-[70px] border border-pos/60 px-3 py-2 text-xs">
+    <div className={`${box} border-pos/60`}>
       <div className="flex min-w-0 items-baseline gap-2">
-        <span className="text-[20px] leading-none font-bold text-pos">{result.latencyMs}ms</span>
+        <span className="text-[19px] leading-none font-bold text-pos">{result.latencyMs} ms</span>
         <span className="truncate text-[10px] text-muted">
           FINALIZED · {result.usedSyncRpc ? "eth_sendRawTransactionSync ✓" : "sendRawTransaction + receipt poll"}
         </span>
-        <a href={result.explorerUrl} target="_blank" rel="noreferrer" className="ml-auto flex shrink-0 items-center gap-0.5 text-muted hover:text-ink">
-          {short(result.txHash)} <ArrowUpRight className="h-3 w-3" />
-        </a>
+        <TxLink r={result} />
       </div>
-      <div className="mt-1.5 truncate text-[11px] text-muted">
-        E#{result.epoch} · ${usd(result.newPriceUsd)} ({result.priceSource}) · <span className="text-neg">✕ {byId.get(result.eliminatedId)?.name}</span> ·{" "}
-        <span className="text-pos">✚ {byId.get(result.spawnedId)?.name}</span>
+      <EpochSentence r={result} byId={byId} />
+      <div className="truncate text-[10px] text-dim">
+        ${usd(result.newPriceUsd)} · {result.priceSource} · Δ {pct(result.priceDeltaBps)}
       </div>
     </div>
   );

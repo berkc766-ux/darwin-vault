@@ -8,30 +8,60 @@ import type { StateView } from "./types";
 const epochCompleted = getAbiItem({ abi: darwinVaultAbi, name: "EpochCompleted" });
 // Epoch → tx hash is immutable, so warm instances never look one up twice.
 const txCache = new Map<number, string>();
-const TX_LOOKBACK = 20;
+const TX_LOOKBACK = 12;
+const LOG_WINDOW = 100n; // max blocks per getLogs call
+let logsBackoffUntil = 0; // after an RPC failure, stop hammering getLogs for a while
 
-async function txHashFor(epochId: number, block: bigint): Promise<string | null> {
-  const hit = txCache.get(epochId);
-  if (hit) return hit;
-  try {
-    const logs = await publicClient.getLogs({
-      address: CONTRACT_ADDRESS,
-      event: epochCompleted,
-      args: { epoch: BigInt(epochId) },
-      fromBlock: block,
-      toBlock: block,
-    });
-    const hash = logs[0]?.transactionHash ?? null;
-    if (hash) txCache.set(epochId, hash);
-    return hash;
-  } catch {
-    return null;
+/**
+ * Resolve tx hashes for epochs not yet cached. Epochs are grouped into ≤100-block windows,
+ * so an auto-evolve batch (consecutive blocks) costs a single getLogs call.
+ */
+async function fillTxHashes(epochs: readonly { epochId: bigint; blockNumber: bigint }[]) {
+  const missing = epochs.filter((e) => !txCache.has(Number(e.epochId)));
+  if (!missing.length || Date.now() < logsBackoffUntil) return;
+  const windows: { from: bigint; to: bigint }[] = [];
+  for (const e of missing) {
+    const w = windows[windows.length - 1];
+    if (w && e.blockNumber - w.from < LOG_WINDOW) w.to = e.blockNumber;
+    else windows.push({ from: e.blockNumber, to: e.blockNumber });
   }
+  try {
+    for (const w of windows) {
+      const logs = await publicClient.getLogs({ address: CONTRACT_ADDRESS, event: epochCompleted, fromBlock: w.from, toBlock: w.to });
+      for (const l of logs) if (l.args.epoch !== undefined) txCache.set(Number(l.args.epoch), l.transactionHash);
+    }
+  } catch {
+    logsBackoffUntil = Date.now() + 10_000;
+  }
+}
+
+// Short shared cache + in-flight dedupe: concurrent polls/viewers cost one set of RPC calls.
+const STATE_TTL_MS = 1500;
+let cached: { at: number; value: StateView } | null = null;
+let inflight: Promise<StateView> | null = null;
+
+export function invalidateState() {
+  cached = null;
 }
 
 /** Full vault state straight from Monad Testnet: summary, every agent, every epoch (+ tx hashes). */
 export async function readState(): Promise<StateView> {
+  if (cached && Date.now() - cached.at < STATE_TTL_MS) return cached.value;
+  if (inflight) return inflight;
+  inflight = readStateUncached()
+    .then((value) => {
+      cached = { at: Date.now(), value };
+      return value;
+    })
+    .finally(() => {
+      inflight = null;
+    });
+  return inflight;
+}
+
+async function readStateUncached(): Promise<StateView> {
   const c = { address: CONTRACT_ADDRESS, abi: darwinVaultAbi } as const;
+  // Batched into a single Multicall3 eth_call by the client.
   const [summary, agents, epochs] = await Promise.all([
     publicClient.readContract({ ...c, functionName: "getSummary" }),
     publicClient.readContract({ ...c, functionName: "getAllAgents" }),
@@ -39,10 +69,9 @@ export async function readState(): Promise<StateView> {
   ]);
   const [epoch, maxGen, lastPrice, totalMon, aliveCount, deadCount] = summary;
 
-  // Each EpochRecord stores its block number → one 1-block getLogs per epoch finds its tx.
-  const recent = epochs.slice(-TX_LOOKBACK);
-  const hashes = await Promise.all(recent.map((e) => txHashFor(Number(e.epochId), e.blockNumber)));
-  const hashByEpoch = new Map(recent.map((e, i) => [Number(e.epochId), hashes[i]]));
+  // Each EpochRecord stores its block number, which bounds the getLogs search for its tx.
+  await fillTxHashes(epochs.slice(-TX_LOOKBACK));
+  const hashByEpoch = new Map(epochs.map((e) => [Number(e.epochId), txCache.get(Number(e.epochId)) ?? null]));
 
   return {
     contract: CONTRACT_ADDRESS,

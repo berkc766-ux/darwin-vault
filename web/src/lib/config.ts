@@ -13,6 +13,8 @@ export const monadTestnet = defineChain({
   nativeCurrency: { name: "Monad", symbol: "MON", decimals: 18 },
   rpcUrls: { default: { http: [RPC_URL] } },
   blockExplorers: { default: { name: "MonadScan", url: EXPLORER_URL } },
+  // Canonical Multicall3 (deployed on Monad Testnet at block 251449).
+  contracts: { multicall3: { address: "0xcA11bde05977b3631167028862bE2a173976CA11", blockCreated: 251449 } },
   testnet: true,
 });
 
