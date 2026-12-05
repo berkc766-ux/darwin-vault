@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+@theme {
+  --color-carbon: #0b0d10;
+  --color-panel: #12151b;
+  --color-raise: #171b22;
+  --color-line: #1f242d;
+  --color-ink: #f3f4f6;
+  --color-muted: #8a94a6;
+  --color-dim: #5a6372;
+  --color-pos: #00d084;
+  --color-neg: #ff3b5c;
+  --color-warn: #f5b041;
+
+  --font-sans: var(--font-grotesk), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains), ui-monospace, SFMono-Regular, monospace;
+}
+
+html,
+body {
+  background: var(--color-carbon);
+  color: var(--color-ink);
+}
+
+body {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Newly spawned agent: crisp emerald border pulse, no glow. */
+@keyframes spawn-flash {
+  0%,
+  100% {
+    border-color: var(--color-pos);
+  }
+  50% {
+    border-color: var(--color-line);
+  }
+}
+.spawn-flash {
+  animation: spawn-flash 0.6s steps(2, jump-none) 5;
+  border-color: var(--color-pos);
+}
+
+@keyframes row-in {
+  from {
+    background: rgb(0 208 132 / 0.12);
+  }
+  to {
+    background: transparent;
+  }
+}
+.row-in {
+  animation: row-in 2.4s ease-out;
+}
+
+.scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line) transparent;
+}
