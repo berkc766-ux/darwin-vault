@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { addressUrl, CONTRACT_ADDRESS, txUrl } from "@/lib/config";
 import type { AgentView, EpochResult, EpochView, PriceView, StateView } from "@/lib/types";
 import { Arena, type Shock } from "./Arena";
+import { CreatureAvatar, ratings, speciesHues } from "./Creature";
 import { WalletBar } from "./WalletBar";
 
 type Mode = "live" | "crash" | "rally";
@@ -145,6 +146,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
   }
 
   const byId = useMemo(() => new Map((state?.agents ?? []).map((a) => [a.id, a])), [state]);
+  const hues = useMemo(() => speciesHues(state?.agents ?? [], state?.epochs ?? []), [state]);
   const alive = useMemo(() => (state?.agents ?? []).filter((a) => a.alive).sort((a, b) => a.id - b.id), [state]);
   // Pool order = the contract's aliveIds slots (a newborn inherits its predecessor's slot).
   const slotKey = state?.aliveIds?.join(",") ?? alive.map((a) => a.id).join(",");
@@ -204,14 +206,14 @@ export function Terminal({ initial }: { initial: StateView | null }) {
           <section className="flex min-h-0 flex-col bg-carbon">
             <SectionHead
               icon={<Activity className="h-3.5 w-3.5" />}
-              title="CREATURE ARENA · ACTIVE POOL"
-              meta={`${alive.length} ALIVE · ${state.summary.deadCount} ELIMINATED · WEIGHTS Σ ${alive.reduce((s, a) => s + a.weight, 0)} BPS`}
+              title="CREATURE ARENA"
+              meta={`${alive.length} ALIVE · ${state.summary.deadCount} ELIMINATED · GEN ${state.summary.maxGen}`}
             />
-            <Arena slots={slots} byId={byId} epoch={epoch} latest={epochsDesc[0] ?? null} shock={shock} status={arenaStatus} />
-            <div className="grid shrink-0 grid-cols-2 gap-px border-t border-line bg-line md:grid-cols-4">
+            <Arena slots={slots} byId={byId} hues={hues} epoch={epoch} latest={epochsDesc[0] ?? null} shock={shock} status={arenaStatus} />
+            <div className="grid shrink-0 grid-cols-2 gap-2 border-t border-line bg-carbon p-2 md:grid-cols-4">
               {slots.map((id) => {
                 const a = byId.get(id);
-                return a ? <AgentCard key={a.id} agent={a} byId={byId} isNew={epoch > 0 && a.bornEpoch === epoch} epoch={epoch} /> : null;
+                return a ? <AgentCard key={a.id} agent={a} hue={hues.get(a.id) ?? 200} isNew={epoch > 0 && a.bornEpoch === epoch} epoch={epoch} /> : null;
               })}
             </div>
             <SectionHead
@@ -335,99 +337,84 @@ function Badge({ children, tone: t = "line" }: { children: React.ReactNode; tone
   return <span className={`num shrink-0 border px-1 text-[9.5px] leading-4 font-bold whitespace-nowrap ${cls}`}>{children}</span>;
 }
 
-function AgentCard({ agent: a, byId, isNew, epoch }: { agent: AgentView; byId: Map<number, AgentView>; isNew: boolean; epoch: number }) {
-  const pa = byId.get(a.parentA);
-  const pb = byId.get(a.parentB);
-  const survived = epoch - a.bornEpoch;
+function AgentCard({ agent: a, hue, isNew, epoch }: { agent: AgentView; hue: number; isNew: boolean; epoch: number }) {
+  const r = ratings(a);
+  const status = isNew ? "NEWBORN" : a.parentA === 0 ? "GENESIS" : `SURVIVED ${epoch - a.bornEpoch}`;
+  const accent = `hsl(${hue} 70% 72%)`;
   return (
-    <div className={`flex min-h-0 min-w-0 flex-col gap-1.5 border bg-panel px-3 py-2.5 ${isNew ? "spawn-flash" : "border-transparent"}`}>
-      <div className="flex min-w-0 items-baseline gap-2">
-        <span className="num truncate text-[14px] font-bold tracking-wide">{a.name}</span>
-        <span className="num ml-auto shrink-0 text-[10.5px] text-dim">#{a.id}</span>
-      </div>
-      <div className="flex min-w-0 items-center gap-1 overflow-hidden">
-        <Badge>GEN {a.generation}</Badge>
-        {isNew ? (
-          <Badge tone="pos">✚ NEW OFFSPRING</Badge>
-        ) : (
-          <>
-            <Badge>{a.parentA === 0 ? "GENESIS" : `BORN E#${a.bornEpoch}`}</Badge>
-            <Badge>SURVIVED {survived}</Badge>
-          </>
-        )}
-      </div>
-      <div className="num flex min-h-4 min-w-0 items-center gap-1 text-[10.5px] leading-4 text-muted">
-        {a.parentA === 0 ? (
-          <span className="truncate">SEEDED AT DEPLOY · NO PARENTS</span>
-        ) : (
-          <>
-            <span className="shrink-0 text-dim">PARENTS</span>
-            <span className="min-w-0 truncate">
-              <span className="text-ink/80">#{a.parentA}</span> {pa?.name}
+    <div
+      className={`relative flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden rounded-md border bg-panel px-3 pt-2.5 pb-2 ${isNew ? "spawn-flash" : ""}`}
+      style={{ borderColor: isNew ? undefined : `hsl(${hue} 45% 40% / 0.55)`, backgroundImage: `linear-gradient(180deg, hsl(${hue} 60% 50% / 0.16), transparent 58%)` }}
+    >
+      {/* header: avatar · name · gen · status */}
+      <div className="flex min-w-0 items-center gap-2">
+        <div className="rounded-full" style={{ background: `hsl(${hue} 50% 30% / 0.35)` }}>
+          <CreatureAvatar agent={a} hue={hue} size={42} newborn={isNew} />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="num truncate text-[13.5px] leading-tight font-bold" style={{ color: accent }} title={`Agent #${a.id}`}>
+            {a.name}
+          </div>
+          <div className="mt-1 flex items-center gap-1">
+            <span className="num rounded-sm bg-ink/10 px-1.5 text-[9.5px] leading-4 font-bold text-ink">GEN {a.generation}</span>
+            <span
+              className={`num rounded-sm px-1.5 text-[9.5px] leading-4 font-bold whitespace-nowrap ${isNew ? "bg-pos/15 text-pos" : "bg-ink/5 text-muted"}`}
+              title={isNew ? `Born in epoch ${a.bornEpoch}` : `Alive for ${epoch - a.bornEpoch} rounds`}
+            >
+              {isNew ? "✦ " : ""}
+              {status}
             </span>
-            <span className="shrink-0 text-dim">×</span>
-            <span className="min-w-0 truncate">
-              <span className="text-ink/80">#{a.parentB}</span> {pb?.name}
-            </span>
-          </>
-        )}
+          </div>
+        </div>
       </div>
 
-      <div className="grid grid-cols-3 gap-1.5">
-        <Stat label="VAULT" value={`${(a.weight / 100).toFixed(1)}%`} />
-        <Stat label="LAST EP" value={pct(a.lastEpochPnlBps, 1)} cls={tone(a.lastEpochPnlBps)} />
-        <Stat label="CUMUL." value={pct(a.cumulativePnlBps, 1)} cls={tone(a.cumulativePnlBps)} />
-      </div>
-      <div className="h-1 w-full bg-line">
-        <div className="h-full bg-ink transition-[width] duration-700" style={{ width: `${a.weight / 100}%` }} />
-      </div>
-
-      <div className="space-y-1">
-        <DnaBar label="RISK" value={`${(a.riskBps / 100).toFixed(1)}%`} frac={(a.riskBps - 500) / 4500} />
-        <MomentumBar bias={a.momentumBias} />
-        <DnaBar label="STOP" value={`${(a.stopLossBps / 100).toFixed(1)}%`} frac={(a.stopLossBps - 200) / 2300} />
-      </div>
-    </div>
-  );
-}
-
-function Stat({ label, value, cls = "text-ink" }: { label: string; value: string; cls?: string }) {
-  return (
-    <div className="min-w-0">
-      <div className="num text-[9px] tracking-wider text-dim">{label}</div>
-      <div className={`num truncate text-[14px] leading-tight font-bold ${cls}`}>{value}</div>
-    </div>
-  );
-}
-
-function DnaBar({ label, value, frac }: { label: string; value: string; frac: number }) {
-  return (
-    <div className="num grid grid-cols-[52px_1fr_48px] items-center gap-1.5 text-[10.5px]">
-      <span className="text-muted">{label}</span>
-      <div className="h-1.5 bg-line">
-        <div className="h-full bg-muted transition-[width] duration-700" style={{ width: `${Math.max(2, frac * 100)}%` }} />
-      </div>
-      <span className="text-right text-ink">{value}</span>
-    </div>
-  );
-}
-
-function MomentumBar({ bias }: { bias: number }) {
-  const w = Math.abs(bias) / 2; // % of full width; half-width = 100
-  return (
-    <div className="num grid grid-cols-[52px_1fr_48px] items-center gap-1.5 text-[10.5px]">
-      <span className="text-muted">MOMENT.</span>
-      <div className="relative h-1.5 bg-line">
-        <div className="absolute top-[-2px] left-1/2 h-[10px] w-px bg-dim" />
-        <div
-          className={`absolute h-full transition-all duration-700 ${bias >= 0 ? "bg-pos/70" : "bg-neg/70"}`}
-          style={bias >= 0 ? { left: "50%", width: `${w}%` } : { right: "50%", width: `${w}%` }}
+      {/* headline pills */}
+      <div className="grid grid-cols-2 gap-1.5">
+        <Pillar label="VAULT" value={`${(a.weight / 100).toFixed(1)}%`} title={`Vault allocation: ${a.weight} of 10000 bps`} />
+        <Pillar
+          label="LAST"
+          value={pct(a.lastEpochPnlBps, 1)}
+          cls={tone(a.lastEpochPnlBps)}
+          title={`Last round: ${a.lastEpochPnlBps} bps · all-time: ${pct(a.cumulativePnlBps)}`}
         />
       </div>
-      <span className="text-right text-ink">
-        {bias > 0 ? "+" : ""}
-        {bias} {bias >= 0 ? "TRD" : "CTR"}
-      </span>
+
+      {/* 1–99 stat bars */}
+      <div className="space-y-1">
+        <StatBar label="AGGRESSION" value={r.aggression} color="#ff9466" title={`Risk exposure ${(a.riskBps / 100).toFixed(1)}%`} />
+        <StatBar
+          label="PACE"
+          value={r.pace}
+          color="#5ec8ff"
+          title={`Momentum ${a.momentumBias > 0 ? "+" : ""}${a.momentumBias} (${a.momentumBias >= 0 ? "trend follower" : "contrarian"})`}
+        />
+        <StatBar label="SHIELD" value={r.shield} color="#b79cff" title={`Stop-loss caps a round's loss at ${(a.stopLossBps / 100).toFixed(1)}%`} />
+      </div>
+
+      <div className="num truncate text-[10.5px] text-muted">
+        {a.parentA === 0 ? "Genesis · founding creature" : `Parents: #${a.parentA} × #${a.parentB}`}
+      </div>
+    </div>
+  );
+}
+
+function Pillar({ label, value, cls = "text-ink", title }: { label: string; value: string; cls?: string; title?: string }) {
+  return (
+    <div className="flex min-w-0 items-baseline justify-between gap-1 rounded-sm bg-carbon/60 px-2 py-1" title={title}>
+      <span className="num text-[9.5px] font-bold tracking-wider text-dim">{label}</span>
+      <span className={`num truncate text-[15px] leading-tight font-bold ${cls}`}>{value}</span>
+    </div>
+  );
+}
+
+function StatBar({ label, value, color, title }: { label: string; value: number; color: string; title: string }) {
+  return (
+    <div className="num grid grid-cols-[74px_1fr_22px] items-center gap-1.5 text-[10px]" title={title}>
+      <span className="font-bold tracking-wide text-muted">{label}</span>
+      <div className="h-1.5 overflow-hidden rounded-full bg-line">
+        <div className="h-full rounded-full transition-[width] duration-700" style={{ width: `${value}%`, background: color }} />
+      </div>
+      <span className="text-right text-[11px] font-bold text-ink">{value}</span>
     </div>
   );
 }

@@ -2,70 +2,47 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { AgentView, EpochView } from "@/lib/types";
+import { bodyColors, CreatureBody, moodOf, type Mood } from "./Creature";
 
 /**
- * Creature Simulation Arena. Every creature is drawn purely from on-chain state:
- *   size   ← vault share (weight)          spikes ← riskBps (count + length + brightness)
- *   orbit + pulse speed ← |momentumBias|  (contrarians orbit the opposite way)
- *   shell ring ← stopLossBps (tight stop = thick close shell, loose stop = thin wide ring)
- *   body tint ← last epoch PnL (emerald gain / crimson loss)
- * Slots follow the contract's aliveIds, so a newborn appears exactly where its predecessor died.
+ * Creature Simulation Arena. Creatures are drawn from on-chain state only (see Creature.tsx).
+ * Slots follow the contract's aliveIds, so a newborn appears exactly where its predecessor fell.
  */
 
 export type Shock = { mode: "live" | "crash" | "rally"; at: number };
 
-const C = {
-  carbon: "#0b0d10",
-  raise: "#171b22",
-  line: "#1f242d",
-  ink: "#f3f4f6",
-  muted: "#8a94a6",
-  dim: "#5a6372",
-  pos: "#00d084",
-  neg: "#ff3b5c",
-};
+const C = { line: "#1f242d", ink: "#f3f4f6", muted: "#8a94a6", dim: "#5a6372", pos: "#00d084", neg: "#ff3b5c", heart: "#ff7aa2" };
 
 const SHOCK_META = {
   crash: { color: C.neg, label: "▼ FLASH CRASH −10% · SHOCKWAVE", push: 1 },
   rally: { color: C.pos, label: "▲ BULL RALLY +12% · SHOCKWAVE", push: -1 },
-  live: { color: C.ink, label: "◆ LIVE MARKET TICK · ETH/USD SPOT", push: 0 },
+  live: { color: C.ink, label: "◆ LIVE MARKET TICK · ETH/USD", push: 0 },
 } as const;
 
-const TRIGGER_LABEL: Record<string, string> = { crash: "FLASH CRASH −10%", rally: "BULL RALLY +12%", live: "LIVE MARKET" };
+const TRIGGER_LABEL: Record<string, string> = { crash: "Flash crash −10%", rally: "Bull rally +12%", live: "Live market" };
 
 const WAVE_MS = 1800;
-const DEATH_MS = 1600;
-const BIRTH_MS = 3200;
-const BIRTH_DELAY = 900; // the eliminated agent gets the stage first
+const DEATH_MS = 1700;
+const BIRTH_MS = 3400;
+const BIRTH_DELAY = 900; // the eliminated creature gets the stage first
 
 const clamp01 = (x: number) => Math.min(1, Math.max(0, x));
 const easeOut = (x: number) => 1 - Math.pow(1 - clamp01(x), 3);
+const easeOutBack = (x: number) => {
+  const c = 1.9;
+  const p = clamp01(x) - 1;
+  return 1 + (c + 1) * p * p * p + c * p * p;
+};
 const pct = (bps: number) => `${bps > 0 ? "+" : bps < 0 ? "−" : "±"}${Math.abs(bps / 100).toFixed(1)}%`;
-
-function mix(a: string, b: string, t: number) {
-  const pa = [1, 3, 5].map((i) => parseInt(a.slice(i, i + 2), 16));
-  const pb = [1, 3, 5].map((i) => parseInt(b.slice(i, i + 2), 16));
-  return `rgb(${pa.map((v, i) => Math.round(v + (pb[i] - v) * clamp01(t))).join(",")})`;
-}
-
-/** Spiky membrane: n spikes whose length grows with risk. */
-function membranePath(cx: number, cy: number, r: number, riskBps: number, rot: number) {
-  const n = 6 + Math.round(riskBps / 500); // 7..16 spikes
-  const spike = r * (0.08 + (riskBps / 5000) * 0.42);
-  let d = "";
-  for (let k = 0; k < n * 2; k++) {
-    const a = rot + (k * Math.PI) / n;
-    const rr = k % 2 === 0 ? r + spike : r * 0.94;
-    d += `${k === 0 ? "M" : "L"}${(cx + Math.cos(a) * rr).toFixed(1)},${(cy + Math.sin(a) * rr).toFixed(1)}`;
-  }
-  return `${d}Z`;
-}
+const heart = (x: number, y: number, s: number) =>
+  `M${x},${y + s * 0.35}C${x - s * 1.1},${y - s * 0.4} ${x - s * 0.45},${y - s * 1.05} ${x},${y - s * 0.45}C${x + s * 0.45},${y - s * 1.05} ${x + s * 1.1},${y - s * 0.4} ${x},${y + s * 0.35}Z`;
 
 type Ghost = { id: number; slot: number; at: number };
 
 export function Arena({
   slots,
   byId,
+  hues,
   epoch,
   latest,
   shock,
@@ -73,19 +50,19 @@ export function Arena({
 }: {
   slots: number[];
   byId: Map<number, AgentView>;
+  hues: Map<number, number>;
   epoch: number;
   latest: EpochView | null;
   shock: Shock | null;
   status: string | null;
 }) {
   const wrap = useRef<HTMLDivElement>(null);
-  const [size, setSize] = useState({ w: 900, h: 380 });
+  const [size, setSize] = useState({ w: 900, h: 440 });
   const [now, setNow] = useState(0);
   const prevSlots = useRef<number[]>(slots);
   const [ghosts, setGhosts] = useState<Ghost[]>([]);
   const [births, setBirths] = useState<Record<number, number>>({});
 
-  // Track real pixel size so circles stay round.
   useLayoutEffect(() => {
     const el = wrap.current;
     if (!el) return;
@@ -94,7 +71,6 @@ export function Arena({
     return () => ro.disconnect();
   }, []);
 
-  // Animation clock.
   useEffect(() => {
     let raf = 0;
     const tick = () => {
@@ -105,66 +81,68 @@ export function Arena({
     return () => cancelAnimationFrame(raf);
   }, []);
 
-  // Diff slots → deaths (ghost stays in its slot) and births.
+  // Diff slots → eliminations (ghost keeps its slot) and births.
   useEffect(() => {
     const prev = prevSlots.current;
     prevSlots.current = slots;
     if (prev === slots) return;
-    const t = performance.now();
+    const at = performance.now();
     const dead: Ghost[] = [];
     const born: Record<number, number> = {};
     slots.forEach((id, i) => {
-      if (!prev.includes(id)) born[id] = t;
+      if (!prev.includes(id)) born[id] = at;
       const old = prev[i];
-      if (old !== undefined && old !== id && !slots.includes(old)) dead.push({ id: old, slot: i, at: t });
+      if (old !== undefined && old !== id && !slots.includes(old)) dead.push({ id: old, slot: i, at });
     });
-    if (dead.length) setGhosts((g) => [...g.filter((x) => t - x.at < DEATH_MS), ...dead]);
+    if (dead.length) setGhosts((g) => [...g.filter((x) => at - x.at < DEATH_MS), ...dead]);
     if (Object.keys(born).length) setBirths((b) => ({ ...b, ...born }));
   }, [slots]);
 
   const { w, h } = size;
-  const TOP = 46; // callout band
-  const BOTTOM = 22; // legend band
-  const LABELS = 34;
+  const TOP = 48;
+  const BOTTOM = 22;
+  const LABELS = 36;
+  const groundY = h - BOTTOM - LABELS;
   const slotW = w / 4;
-  const EXT = 1.85; // aura / stop-loss shell / offspring ring reach ~1.85x the body radius
-  const availH = h - TOP - BOTTOM - LABELS;
-  const rMax = Math.max(14, Math.min((slotW / 2 - 10) / EXT, (availH / 2 - 14) / EXT));
-  const labelY = (h - TOP - BOTTOM - LABELS) / 2 + TOP + rMax * EXT + 12;
-  const rMin = rMax * 0.42;
-  const cyBase = TOP + (h - TOP - BOTTOM - LABELS) / 2;
+  const rMax = Math.max(14, Math.min((slotW / 2 - 10) / 1.6, (groundY - TOP - 18) / 3.1));
+  const rMin = rMax * 0.5;
   const t = now / 1000;
 
-  // Shock wave position.
-  const waveAge = shock ? now - shock.at : Infinity;
-  const waveP = waveAge / WAVE_MS;
-  const waveOn = shock && waveP >= 0 && waveP <= 1;
+  const waveP = shock ? (now - shock.at) / WAVE_MS : -1;
+  const waveOn = !!shock && waveP >= 0 && waveP <= 1;
   const waveX = -0.15 * w + waveP * 1.3 * w;
   const waveMeta = shock ? SHOCK_META[shock.mode] : null;
 
-  // Creature geometry for this frame (positions also feed the lineage threads).
   const creatures = slots.map((id, i) => {
     const a = byId.get(id);
+    const hue = hues.get(id) ?? 200;
     const share = (a?.weight ?? 2500) / 10000;
     const r = rMin + (rMax - rMin) * Math.sqrt(clamp01(share / 0.5));
-    const mom = a?.momentumBias ?? 0;
-    const dir = mom >= 0 ? 1 : -1;
-    const omega = 0.35 + (Math.abs(mom) / 100) * 1.5;
+    const pace = Math.abs(a?.momentumBias ?? 0) / 100;
+    const dir = (a?.momentumBias ?? 0) >= 0 ? 1 : -1;
     const phase = (id * 1.7) % (Math.PI * 2);
-    const amp = Math.max(3, Math.min(slotW / 2 - r * EXT - 4, 20));
-    const ang = dir * t * omega + phase;
-    let cx = slotW * (i + 0.5) + amp * Math.sin(ang);
-    let cy = cyBase + amp * 0.55 * Math.sin(2 * ang);
+    const amp = Math.max(2, Math.min(slotW / 2 - r * 1.5 - 6, 18));
+    const ang = dir * t * (0.35 + pace * 0.6) + phase;
+    let x = slotW * (i + 0.5) + amp * Math.sin(ang);
+    const vx = dir * Math.cos(ang);
+    const freq = 0.8 + pace * 1.9;
+    const hp = Math.abs(Math.sin(Math.PI * t * freq + phase));
+    const hop = r * (0.04 + pace * 0.32) * hp;
+    let squash = 1 + 0.16 * Math.pow(1 - hp, 6) * (0.4 + pace) - 0.05 * hp * pace;
+    let y = groundY - r * 0.98 - hop;
+    let near = 0;
     if (waveOn && waveMeta) {
-      const near = Math.exp(-Math.pow((cx - waveX) / (0.07 * w), 2));
-      cy += near * Math.min(16, rMax * 0.4) * waveMeta.push;
-      cx += near * (waveMeta.push === 0 ? 3 * Math.sin(t * 40) : 0);
+      near = Math.exp(-Math.pow((x - waveX) / (0.08 * w), 2));
+      if (waveMeta.push > 0) {
+        y += near * r * 0.18;
+        squash += near * 0.22;
+      } else if (waveMeta.push < 0) {
+        y -= near * r * 0.5;
+        squash -= near * 0.12;
+      } else x += near * 3 * Math.sin(t * 40);
     }
-    const vx = Math.cos(ang);
-    const vy = Math.cos(2 * ang);
-    const bornAt = births[id];
-    const age = bornAt !== undefined ? now - bornAt : Infinity;
-    return { id, a, i, r, cx, cy, vx, vy, omega, dir, age };
+    const age = births[id] !== undefined ? now - births[id] : Infinity;
+    return { id, a, i, hue, r, x, y, vx, hop, squash, pace, near, age };
   });
   const pos = new Map(creatures.map((c) => [c.id, c]));
 
@@ -172,21 +150,24 @@ export function Arena({
     <div ref={wrap} className="relative min-h-0 flex-1 overflow-hidden bg-carbon">
       <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="absolute inset-0 block" aria-label="Creature simulation arena">
         <defs>
-          <pattern id="arena-grid" width="24" height="24" patternUnits="userSpaceOnUse">
-            <path d="M24 0H0V24" fill="none" stroke={C.line} strokeWidth="0.6" />
+          <pattern id="arena-dots" width="22" height="22" patternUnits="userSpaceOnUse">
+            <circle cx="11" cy="11" r="0.9" fill="#2a303b" />
           </pattern>
+          <linearGradient id="arena-floor" x1="0" x2="0" y1="0" y2="1">
+            <stop offset="0" stopColor="#1a1f28" stopOpacity="0.9" />
+            <stop offset="1" stopColor="#0b0d10" stopOpacity="0" />
+          </linearGradient>
           {waveMeta && (
             <linearGradient id="wave-band" x1="0" x2="1" y1="0" y2="0">
               <stop offset="0" stopColor={waveMeta.color} stopOpacity="0" />
-              <stop offset="0.5" stopColor={waveMeta.color} stopOpacity="0.16" />
+              <stop offset="0.5" stopColor={waveMeta.color} stopOpacity="0.18" />
               <stop offset="1" stopColor={waveMeta.color} stopOpacity="0" />
             </linearGradient>
           )}
         </defs>
-        <rect width={w} height={h} fill="url(#arena-grid)" opacity="0.55" />
-        {[1, 2, 3].map((k) => (
-          <line key={k} x1={slotW * k} x2={slotW * k} y1={TOP} y2={h - BOTTOM} stroke={C.line} strokeDasharray="2 6" />
-        ))}
+        <rect width={w} height={h} fill="url(#arena-dots)" />
+        <rect x={0} y={groundY} width={w} height={h - groundY} fill="url(#arena-floor)" />
+        <line x1={0} x2={w} y1={groundY} y2={groundY} stroke="#2a303b" strokeWidth="1.5" />
 
         {/* market shockwave */}
         {waveOn && waveMeta && (
@@ -194,39 +175,32 @@ export function Arena({
             <rect x={waveX - 0.1 * w} y={0} width={0.2 * w} height={h} fill="url(#wave-band)" />
             <path
               d={Array.from({ length: 41 }, (_, k) => {
-                const y = (k / 40) * h;
-                const x = waveX + Math.sin(k * 0.55 + t * 9) * 7;
-                return `${k ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`;
+                const yy = (k / 40) * h;
+                const xx = waveX + Math.sin(k * 0.55 + t * 9) * 7;
+                return `${k ? "L" : "M"}${xx.toFixed(1)},${yy.toFixed(1)}`;
               }).join("")}
               fill="none"
               stroke={waveMeta.color}
-              strokeWidth="1.5"
+              strokeWidth="2"
+              strokeLinecap="round"
               opacity={0.85 * (1 - waveP * 0.5)}
             />
           </g>
         )}
 
-        {/* lineage threads: parents → newborn */}
+        {/* lineage threads: hearts travel from both parents to the newborn */}
         {creatures.map((c) => {
-          if (!c.a || c.age > BIRTH_MS) return null;
-          if (c.age < BIRTH_DELAY) return null;
-          const fade = 1 - clamp01((c.age - 2200) / 1000);
+          if (!c.a || c.age > BIRTH_MS || c.age < BIRTH_DELAY) return null;
+          const fade = 1 - clamp01((c.age - 2400) / 1000);
           return [c.a.parentA, c.a.parentB].map((pid) => {
             const p = pos.get(pid);
             if (!p) return null;
+            const q = ((c.age - BIRTH_DELAY) / 900) % 1;
             return (
-              <line
-                key={`${c.id}-${pid}`}
-                x1={p.cx}
-                y1={p.cy}
-                x2={c.cx}
-                y2={c.cy}
-                stroke={C.pos}
-                strokeWidth="1.2"
-                strokeDasharray="4 5"
-                strokeDashoffset={-now / 30}
-                opacity={0.8 * fade}
-              />
+              <g key={`${c.id}-${pid}`} opacity={fade}>
+                <line x1={p.x} y1={p.y} x2={c.x} y2={c.y} stroke={C.pos} strokeWidth="1.4" strokeDasharray="4 6" strokeDashoffset={-now / 30} opacity={0.75} />
+                <path d={heart(p.x + (c.x - p.x) * q, p.y + (c.y - p.y) * q, 6)} fill={C.heart} />
+              </g>
             );
           });
         })}
@@ -236,137 +210,121 @@ export function Arena({
           const a = c.a;
           if (!a) return null;
           const growing = c.age < BIRTH_MS;
-          const grow = growing ? easeOut((c.age - BIRTH_DELAY) / 700) : 1;
-          if (grow <= 0) return null;
-          const r = c.r * grow * (1 + 0.035 * Math.sin(t * c.omega * 2.4));
-          const risk = a.riskBps / 5000;
-          const slTight = 1 - (a.stopLossBps - 200) / 2300; // 1 = tight stop
-          const shellR = r * (1.42 + (1 - slTight) * 0.3);
-          const tint = a.lastEpochPnlBps > 0 ? C.pos : a.lastEpochPnlBps < 0 ? C.neg : C.muted;
+          const grow = growing ? easeOutBack((c.age - BIRTH_DELAY) / 750) : 1;
+          if (grow <= 0.01) return null;
           const isNew = epoch > 0 && a.bornEpoch === epoch;
-          const ringQ = clamp01((c.age - BIRTH_DELAY) / 1300);
-          const nx = c.cx + c.vx * r * 0.32 * c.dir;
-          const ny = c.cy + c.vy * r * 0.22 * c.dir;
+          const mood: Mood = c.near > 0.35 ? "shocked" : isNew ? "happy" : moodOf(a.lastEpochPnlBps);
+          const look: [number, number] = waveOn ? [Math.sign(waveX - c.x) * Math.min(1, Math.abs(waveX - c.x) / 60), -0.3] : [c.vx * 0.7, 0.15 * Math.sin(t * 0.7 + a.id)];
+          const col = bodyColors(c.hue, mood);
+          const r = c.r;
+          const ringQ = clamp01((c.age - BIRTH_DELAY) / 1200);
+          const labelX = slotW * (c.i + 0.5);
+          const chipY = c.y - r * 1.95 - 6;
           return (
             <g key={a.id}>
-              {/* risk aura */}
-              <circle cx={c.cx} cy={c.cy} r={r * 1.75} fill={tint} opacity={0.025 + risk * 0.06} />
-              {/* stop-loss shell */}
-              <circle
-                cx={c.cx}
-                cy={c.cy}
-                r={shellR}
-                fill="none"
-                stroke={C.muted}
-                strokeOpacity={0.35 + slTight * 0.45}
-                strokeWidth={0.8 + slTight * 3}
-                strokeDasharray={`${4 + slTight * 14} ${3 + (1 - slTight) * 7}`}
-                transform={`rotate(${(t * 12 * c.dir) % 360} ${c.cx} ${c.cy})`}
-              />
-              {/* membrane (risk spikes) */}
-              <path
-                d={membranePath(c.cx, c.cy, r, a.riskBps, t * (0.15 + risk * 0.6) * c.dir)}
-                fill={C.raise}
-                stroke={mix(C.dim, C.ink, 0.25 + risk * 0.75)}
-                strokeWidth={1 + risk * 0.8}
-                strokeLinejoin="round"
-              />
-              {/* body tinted by last epoch PnL */}
-              <circle cx={c.cx} cy={c.cy} r={r * 0.78} fill={tint} fillOpacity={0.16} stroke={tint} strokeOpacity={0.5} strokeWidth="1" />
-              {/* nucleus leans into its direction of travel */}
-              <circle cx={nx} cy={ny} r={Math.max(3, r * 0.2)} fill={C.ink} opacity={0.9} />
-              <circle cx={nx} cy={ny} r={Math.max(1.5, r * 0.08)} fill={C.carbon} />
-
-              {/* birth: expanding emerald ring + persistent dashed ring while newest */}
-              {growing && ringQ < 1 && (
-                <circle cx={c.cx} cy={c.cy} r={shellR * (1 + ringQ * 1.1)} fill="none" stroke={C.pos} strokeWidth={2.5 * (1 - ringQ)} opacity={1 - ringQ} />
-              )}
-              {isNew && (
-                <circle
-                  cx={c.cx}
-                  cy={c.cy}
-                  r={shellR + 7}
-                  fill="none"
-                  stroke={C.pos}
-                  strokeWidth="1.5"
-                  strokeDasharray="3 5"
-                  transform={`rotate(${(-t * 25) % 360} ${c.cx} ${c.cy})`}
+              {/* shadow */}
+              <ellipse cx={c.x} cy={groundY + 1} rx={r * 0.78 * grow * (1 - (0.3 * c.hop) / (r * 0.4 + 1))} ry={r * 0.1 * grow} fill="#000" opacity={0.45} />
+              {/* PACE trail */}
+              {c.pace > 0.35 &&
+                [1, 2].map((k) => (
+                  <ellipse key={k} cx={c.x - c.vx * r * 0.42 * k} cy={c.y + r * 0.1} rx={r * (0.9 - 0.12 * k) * grow} ry={r * (0.75 - 0.1 * k) * grow} fill={col.body} opacity={(0.14 / k) * c.pace} />
+                ))}
+              <g transform={`translate(${c.x.toFixed(1)} ${c.y.toFixed(1)}) scale(${grow.toFixed(3)})`}>
+                <CreatureBody
+                  r={r}
+                  hue={c.hue}
+                  dna={a}
+                  mood={mood}
+                  t={t}
+                  seed={a.id}
+                  look={look}
+                  squash={c.squash}
+                  newborn={isNew}
+                  bigLoss={a.lastEpochPnlBps <= -300}
                 />
+              </g>
+              {/* birth burst */}
+              {growing && ringQ > 0 && ringQ < 1 && (
+                <circle cx={c.x} cy={c.y} r={r * (1.3 + ringQ * 1.3)} fill="none" stroke={C.pos} strokeWidth={3 * (1 - ringQ)} opacity={1 - ringQ} />
               )}
-              {(isNew || growing) && (
-                <text x={c.cx} y={c.cy - shellR - 14} textAnchor="middle" className="num" fontSize="10.5" fontWeight="700" fill={C.pos}>
-                  ✚ {growing ? "BORN" : "NEW OFFSPRING"} · #{a.parentA} × #{a.parentB}
+              {/* floating callout above head */}
+              {isNew || growing ? (
+                <text x={c.x} y={chipY} textAnchor="middle" className="num" fontSize="11" fontWeight="700" fill={C.pos}>
+                  ✦ NEWBORN · #{a.parentA} × #{a.parentB}
+                </text>
+              ) : (
+                <text x={c.x} y={chipY} textAnchor="middle" className="num" fontSize="11.5" fontWeight="700" fill={a.lastEpochPnlBps > 0 ? C.pos : a.lastEpochPnlBps < 0 ? C.neg : C.muted}>
+                  {a.lastEpochPnlBps > 0 ? "▲" : a.lastEpochPnlBps < 0 ? "▼" : "•"} {pct(a.lastEpochPnlBps)}
                 </text>
               )}
-
-              {/* labels */}
-              <text x={slotW * (c.i + 0.5)} y={labelY} textAnchor="middle" className="num" fontSize="12" fontWeight="700" fill={C.ink}>
+              {/* name plate under the ground line */}
+              <text x={labelX} y={groundY + 17} textAnchor="middle" className="num" fontSize="12.5" fontWeight="700" fill={col.name}>
                 {a.name}
               </text>
-              <text x={slotW * (c.i + 0.5)} y={labelY + 14} textAnchor="middle" className="num" fontSize="10" fill={C.muted}>
-                GEN {a.generation} · {(a.weight / 100).toFixed(1)}% VAULT ·{" "}
-                <tspan fill={tint}>{pct(a.lastEpochPnlBps)}</tspan>
+              <text x={labelX} y={groundY + 31} textAnchor="middle" className="num" fontSize="10" fill={C.muted}>
+                GEN {a.generation} · VAULT {(a.weight / 100).toFixed(1)}%
               </text>
             </g>
           );
         })}
-        {/* eliminated ghosts (drawn on top so the fade reads over the newborn) */}
+
+        {/* eliminated: X-eyes, greys out, floats up with a halo (drawn on top) */}
         {ghosts.map((g) => {
           const a = byId.get(g.id);
           const age = now - g.at;
           if (!a || age > DEATH_MS || age < 0) return null;
           const q = clamp01(age / DEATH_MS);
+          const r = rMax * 0.65;
           const cx = slotW * (g.slot + 0.5);
-          const r = rMax * 0.7 * (1 - 0.65 * easeOut(q));
+          const cy = groundY - r * 0.98 - easeOut(q) * r * 1.3;
           return (
-            <g key={`ghost-${g.id}-${g.at}`} opacity={1 - q}>
-              <path d={membranePath(cx, cyBase, r, a.riskBps, q * 2)} fill={C.neg} fillOpacity={0.12} stroke={C.neg} strokeWidth="1.5" />
-              <path d={`M${cx - r * 0.5},${cyBase - r * 0.5}L${cx + r * 0.5},${cyBase + r * 0.5}M${cx + r * 0.5},${cyBase - r * 0.5}L${cx - r * 0.5},${cyBase + r * 0.5}`} stroke={C.neg} strokeWidth="2.5" />
-              <text x={cx} y={cyBase - rMax * EXT} textAnchor="middle" className="num" fontSize="11" fontWeight="700" fill={C.neg}>
-                ✕ ELIMINATED
+            <g key={`ghost-${g.id}-${g.at}`} opacity={1 - q * q}>
+              <g transform={`translate(${cx.toFixed(1)} ${cy.toFixed(1)})`}>
+                <CreatureBody r={r} hue={hues.get(g.id) ?? 0} dna={a} mood="dead" t={now / 1000} seed={a.id} shield={false} />
+                <ellipse cx={0} cy={-r * 1.55} rx={r * 0.38} ry={r * 0.1} fill="none" stroke="#f5e6a3" strokeWidth="2" />
+              </g>
+              <text x={cx} y={cy - r * 1.95} textAnchor="middle" className="num" fontSize="12" fontWeight="700" fill={C.neg}>
+                ✕ ELIMINATED {pct(a.lastEpochPnlBps)}
               </text>
-              <text x={cx} y={labelY} textAnchor="middle" className="num" fontSize="11" fill={C.neg} textDecoration="line-through">
-                {a.name} {pct(a.lastEpochPnlBps)}
+              <text x={cx} y={groundY + 17} textAnchor="middle" className="num" fontSize="12.5" fill={C.neg} textDecoration="line-through">
+                {a.name}
               </text>
             </g>
           );
         })}
-
       </svg>
 
       {/* plain-language event callout */}
-      <div className="pointer-events-none absolute top-2.5 left-3 right-3 flex items-start gap-3">
-        <div className="num min-w-0 text-[11px] leading-[17px]">
+      <div className="pointer-events-none absolute top-2.5 right-3 left-3 flex items-start gap-3">
+        <div className="min-w-0 text-[12px] leading-[18px]">
           {status ? (
-            <div className="font-bold tracking-wider text-ink">{status}</div>
+            <div className="num font-bold tracking-wide text-ink">{status}</div>
           ) : latest ? (
-            <div className="truncate font-bold tracking-wider text-muted">
-              LATEST · EPOCH #{latest.epochId} · {TRIGGER_LABEL[latest.triggerType] ?? latest.triggerType.toUpperCase()} · Δ {pct(latest.priceDeltaBps)}
+            <div className="num truncate font-bold tracking-wide text-muted">
+              Round #{latest.epochId} · {TRIGGER_LABEL[latest.triggerType] ?? latest.triggerType} · ETH {pct(latest.priceDeltaBps)}
             </div>
           ) : (
-            <div className="font-bold tracking-wider text-muted">GENESIS POOL · 4 SEED STRATEGIES · NO EPOCHS YET</div>
+            <div className="num font-bold text-muted">Genesis pool · 4 founding creatures · no rounds yet</div>
           )}
           {latest && (
             <div className="truncate text-muted">
-              <span className="text-neg">✕ {byId.get(latest.eliminatedAgentId)?.name} eliminated</span>
-              {" "}({pct(byId.get(latest.eliminatedAgentId)?.lastEpochPnlBps ?? 0)} this epoch) <span className="text-dim">→</span>{" "}
-              <span className="text-pos">✚ {byId.get(latest.spawnedAgentId)?.name} born</span> from #{byId.get(latest.spawnedAgentId)?.parentA}{" "}
-              {byId.get(byId.get(latest.spawnedAgentId)?.parentA ?? 0)?.name} × #{byId.get(latest.spawnedAgentId)?.parentB}{" "}
-              {byId.get(byId.get(latest.spawnedAgentId)?.parentB ?? 0)?.name}
+              <span className="font-semibold text-neg">✕ {byId.get(latest.eliminatedAgentId)?.name} was eliminated</span>{" "}
+              ({pct(byId.get(latest.eliminatedAgentId)?.lastEpochPnlBps ?? 0)}) <span className="text-dim">→</span>{" "}
+              <span className="font-semibold text-pos">✦ {byId.get(latest.spawnedAgentId)?.name} was born</span> to #{byId.get(latest.spawnedAgentId)?.parentA} ×
+              #{byId.get(latest.spawnedAgentId)?.parentB}
             </div>
           )}
         </div>
         {waveOn && waveMeta && (
-          <div className="num ml-auto shrink-0 border px-2 py-0.5 text-[10.5px] font-bold tracking-wider" style={{ color: waveMeta.color, borderColor: waveMeta.color }}>
+          <div className="num ml-auto shrink-0 rounded-sm border px-2 py-0.5 text-[10.5px] font-bold tracking-wider" style={{ color: waveMeta.color, borderColor: waveMeta.color }}>
             {waveMeta.label}
           </div>
         )}
       </div>
 
-      {/* legend: how DNA maps to the creature */}
-      <div className="num pointer-events-none absolute right-3 bottom-1.5 left-3 flex justify-between text-[9.5px] tracking-wider text-dim">
-        <span>SIZE = VAULT SHARE · SPIKES = RISK · SPEED = MOMENTUM · SHELL = STOP-LOSS · TINT = LAST EPOCH PnL</span>
-        <span>SLOTS = ON-CHAIN aliveIds</span>
+      {/* legend */}
+      <div className="pointer-events-none absolute right-3 bottom-1.5 left-3 text-[10px] text-dim">
+        Bigger = more of the vault · Crest = aggression · Bounce = pace · Bubble = shield · Face = how the last round went
       </div>
     </div>
   );
