@@ -62,10 +62,11 @@ export async function readState(): Promise<StateView> {
 async function readStateUncached(): Promise<StateView> {
   const c = { address: CONTRACT_ADDRESS, abi: darwinVaultAbi } as const;
   // Batched into a single Multicall3 eth_call by the client.
-  const [summary, agents, epochs] = await Promise.all([
+  const [summary, agents, epochs, aliveIds] = await Promise.all([
     publicClient.readContract({ ...c, functionName: "getSummary" }),
     publicClient.readContract({ ...c, functionName: "getAllAgents" }),
     publicClient.readContract({ ...c, functionName: "getEpochs" }),
+    publicClient.readContract({ ...c, functionName: "getAliveIds" }),
   ]);
   const [epoch, maxGen, lastPrice, totalMon, aliveCount, deadCount] = summary;
 
@@ -75,6 +76,7 @@ async function readStateUncached(): Promise<StateView> {
 
   return {
     contract: CONTRACT_ADDRESS,
+    aliveIds: aliveIds.map(Number),
     explorer: EXPLORER_URL,
     summary: {
       epoch: Number(epoch),

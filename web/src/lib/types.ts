@@ -38,6 +38,8 @@ export type StateView = {
     aliveCount: number;
     deadCount: number;
   };
+  /** On-chain pool slots: a newborn takes the slot of the agent it replaced. */
+  aliveIds: number[];
   agents: AgentView[];
   epochs: EpochView[];
 };

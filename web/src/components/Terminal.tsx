@@ -4,6 +4,7 @@ import { Activity, ArrowUpRight, Dna, Loader2, Repeat, Skull, Square, TrendingDo
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { addressUrl, CONTRACT_ADDRESS, txUrl } from "@/lib/config";
 import type { AgentView, EpochResult, EpochView, PriceView, StateView } from "@/lib/types";
+import { Arena, type Shock } from "./Arena";
 import { WalletBar } from "./WalletBar";
 
 type Mode = "live" | "crash" | "rally";
@@ -43,6 +44,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
   const [latency, setLatency] = useState<Record<string, Latency>>({});
   const [now, setNow] = useState(() => Date.now());
   const [batch, setBatch] = useState<Batch | null>(null);
+  const [shock, setShock] = useState<Shock | null>(null);
   const [gens, setGens] = useState(5);
   const busyRef = useRef(false);
   const stopRef = useRef(false);
@@ -77,6 +79,7 @@ export function Terminal({ initial }: { initial: StateView | null }) {
 
   /** One real runEpoch tx via the API; refreshes chain state before publishing the result. */
   async function requestEpoch(mode: Mode): Promise<EpochResult> {
+    setShock({ mode, at: performance.now() }); // market wave sweeps the arena as the shock is submitted
     const r = await fetch("/api/epoch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -143,6 +146,14 @@ export function Terminal({ initial }: { initial: StateView | null }) {
 
   const byId = useMemo(() => new Map((state?.agents ?? []).map((a) => [a.id, a])), [state]);
   const alive = useMemo(() => (state?.agents ?? []).filter((a) => a.alive).sort((a, b) => a.id - b.id), [state]);
+  // Pool order = the contract's aliveIds slots (a newborn inherits its predecessor's slot).
+  const slotKey = state?.aliveIds?.join(",") ?? alive.map((a) => a.id).join(",");
+  const slots = useMemo(() => (slotKey ? slotKey.split(",").map(Number) : []), [slotKey]);
+  const arenaStatus = batch?.running
+    ? `AUTO-EVOLVING ${Math.min(batch.done + 1, batch.total)} / ${batch.total}${busy ? ` · ${busy.toUpperCase()} SHOCK` : ""} · SIGNING ON MONAD…`
+    : busy
+      ? `${busy.toUpperCase()} EPOCH · SIGNING runEpoch ON MONAD TESTNET…`
+      : null;
   const epochsDesc = useMemo(() => [...(state?.epochs ?? [])].reverse(), [state]);
   const epoch = state?.summary.epoch ?? 0;
 
@@ -193,13 +204,15 @@ export function Terminal({ initial }: { initial: StateView | null }) {
           <section className="flex min-h-0 flex-col bg-carbon">
             <SectionHead
               icon={<Activity className="h-3.5 w-3.5" />}
-              title="ACTIVE POOL"
+              title="CREATURE ARENA · ACTIVE POOL"
               meta={`${alive.length} ALIVE · ${state.summary.deadCount} ELIMINATED · WEIGHTS Σ ${alive.reduce((s, a) => s + a.weight, 0)} BPS`}
             />
-            <div className="grid min-h-0 flex-[3] grid-cols-1 gap-px bg-line md:grid-cols-2 md:grid-rows-2">
-              {alive.map((a) => (
-                <AgentCard key={a.id} agent={a} byId={byId} isNew={epoch > 0 && a.bornEpoch === epoch} />
-              ))}
+            <Arena slots={slots} byId={byId} epoch={epoch} latest={epochsDesc[0] ?? null} shock={shock} status={arenaStatus} />
+            <div className="grid shrink-0 grid-cols-2 gap-px border-t border-line bg-line md:grid-cols-4">
+              {slots.map((id) => {
+                const a = byId.get(id);
+                return a ? <AgentCard key={a.id} agent={a} byId={byId} isNew={epoch > 0 && a.bornEpoch === epoch} epoch={epoch} /> : null;
+              })}
             </div>
             <SectionHead
               icon={<Skull className="h-3.5 w-3.5" />}
@@ -317,20 +330,35 @@ function SectionHead({ icon, title, meta, border }: { icon: React.ReactNode; tit
   );
 }
 
-function AgentCard({ agent: a, byId, isNew }: { agent: AgentView; byId: Map<number, AgentView>; isNew: boolean }) {
+function Badge({ children, tone: t = "line" }: { children: React.ReactNode; tone?: "line" | "pos" | "neg" }) {
+  const cls = t === "pos" ? "border-pos bg-pos/10 text-pos" : t === "neg" ? "border-neg/70 bg-neg/10 text-neg" : "border-line text-muted";
+  return <span className={`num shrink-0 border px-1 text-[9.5px] leading-4 font-bold whitespace-nowrap ${cls}`}>{children}</span>;
+}
+
+function AgentCard({ agent: a, byId, isNew, epoch }: { agent: AgentView; byId: Map<number, AgentView>; isNew: boolean; epoch: number }) {
   const pa = byId.get(a.parentA);
   const pb = byId.get(a.parentB);
+  const survived = epoch - a.bornEpoch;
   return (
-    <div className={`flex min-h-0 flex-col gap-2.5 border bg-panel p-3.5 ${isNew ? "spawn-flash" : "border-transparent"}`}>
-      <div className="flex items-center gap-2">
-        <span className="num truncate text-[17px] font-bold tracking-wide">{a.name}</span>
-        <span className="num border border-line px-1.5 py-px text-[10px] font-bold text-muted">GEN {a.generation}</span>
-        {isNew && <span className="num border border-pos bg-pos/10 px-1.5 py-px text-[10px] font-bold text-pos">NEW OFFSPRING</span>}
-        <span className="num ml-auto text-[11px] text-dim">#{a.id}</span>
+    <div className={`flex min-h-0 min-w-0 flex-col gap-1.5 border bg-panel px-3 py-2.5 ${isNew ? "spawn-flash" : "border-transparent"}`}>
+      <div className="flex min-w-0 items-baseline gap-2">
+        <span className="num truncate text-[14px] font-bold tracking-wide">{a.name}</span>
+        <span className="num ml-auto shrink-0 text-[10.5px] text-dim">#{a.id}</span>
       </div>
-      <div className="num flex min-h-5 min-w-0 items-center gap-1.5 text-[11.5px] leading-5 text-muted">
+      <div className="flex min-w-0 items-center gap-1 overflow-hidden">
+        <Badge>GEN {a.generation}</Badge>
+        {isNew ? (
+          <Badge tone="pos">✚ NEW OFFSPRING</Badge>
+        ) : (
+          <>
+            <Badge>{a.parentA === 0 ? "GENESIS" : `BORN E#${a.bornEpoch}`}</Badge>
+            <Badge>SURVIVED {survived}</Badge>
+          </>
+        )}
+      </div>
+      <div className="num flex min-h-4 min-w-0 items-center gap-1 text-[10.5px] leading-4 text-muted">
         {a.parentA === 0 ? (
-          <span className="whitespace-nowrap">GENESIS · SEEDED AT DEPLOY</span>
+          <span className="truncate">SEEDED AT DEPLOY · NO PARENTS</span>
         ) : (
           <>
             <span className="shrink-0 text-dim">PARENTS</span>
@@ -341,26 +369,23 @@ function AgentCard({ agent: a, byId, isNew }: { agent: AgentView; byId: Map<numb
             <span className="min-w-0 truncate">
               <span className="text-ink/80">#{a.parentB}</span> {pb?.name}
             </span>
-            <span className="ml-auto shrink-0 whitespace-nowrap border border-line px-1.5 text-[10px] leading-4 text-muted">
-              BORN E#{a.bornEpoch}
-            </span>
           </>
         )}
       </div>
 
-      <div className="grid grid-cols-3 gap-2">
-        <Stat label="VAULT SHARE" value={`${(a.weight / 100).toFixed(2)}%`} />
-        <Stat label="LAST EPOCH" value={pct(a.lastEpochPnlBps)} cls={tone(a.lastEpochPnlBps)} />
-        <Stat label="CUMULATIVE" value={pct(a.cumulativePnlBps)} cls={tone(a.cumulativePnlBps)} />
+      <div className="grid grid-cols-3 gap-1.5">
+        <Stat label="VAULT" value={`${(a.weight / 100).toFixed(1)}%`} />
+        <Stat label="LAST EP" value={pct(a.lastEpochPnlBps, 1)} cls={tone(a.lastEpochPnlBps)} />
+        <Stat label="CUMUL." value={pct(a.cumulativePnlBps, 1)} cls={tone(a.cumulativePnlBps)} />
       </div>
       <div className="h-1 w-full bg-line">
         <div className="h-full bg-ink transition-[width] duration-700" style={{ width: `${a.weight / 100}%` }} />
       </div>
 
-      <div className="mt-auto space-y-2">
+      <div className="space-y-1">
         <DnaBar label="RISK" value={`${(a.riskBps / 100).toFixed(1)}%`} frac={(a.riskBps - 500) / 4500} />
         <MomentumBar bias={a.momentumBias} />
-        <DnaBar label="STOP-LOSS" value={`${(a.stopLossBps / 100).toFixed(1)}%`} frac={(a.stopLossBps - 200) / 2300} />
+        <DnaBar label="STOP" value={`${(a.stopLossBps / 100).toFixed(1)}%`} frac={(a.stopLossBps - 200) / 2300} />
       </div>
     </div>
   );
@@ -368,16 +393,16 @@ function AgentCard({ agent: a, byId, isNew }: { agent: AgentView; byId: Map<numb
 
 function Stat({ label, value, cls = "text-ink" }: { label: string; value: string; cls?: string }) {
   return (
-    <div>
-      <div className="num text-[9.5px] tracking-wider text-dim">{label}</div>
-      <div className={`num text-[19px] leading-tight font-bold ${cls}`}>{value}</div>
+    <div className="min-w-0">
+      <div className="num text-[9px] tracking-wider text-dim">{label}</div>
+      <div className={`num truncate text-[14px] leading-tight font-bold ${cls}`}>{value}</div>
     </div>
   );
 }
 
 function DnaBar({ label, value, frac }: { label: string; value: string; frac: number }) {
   return (
-    <div className="num grid grid-cols-[76px_1fr_64px] items-center gap-2 text-[11.5px]">
+    <div className="num grid grid-cols-[52px_1fr_48px] items-center gap-1.5 text-[10.5px]">
       <span className="text-muted">{label}</span>
       <div className="h-1.5 bg-line">
         <div className="h-full bg-muted transition-[width] duration-700" style={{ width: `${Math.max(2, frac * 100)}%` }} />
@@ -390,8 +415,8 @@ function DnaBar({ label, value, frac }: { label: string; value: string; frac: nu
 function MomentumBar({ bias }: { bias: number }) {
   const w = Math.abs(bias) / 2; // % of full width; half-width = 100
   return (
-    <div className="num grid grid-cols-[76px_1fr_64px] items-center gap-2 text-[11.5px]">
-      <span className="text-muted">MOMENTUM</span>
+    <div className="num grid grid-cols-[52px_1fr_48px] items-center gap-1.5 text-[10.5px]">
+      <span className="text-muted">MOMENT.</span>
       <div className="relative h-1.5 bg-line">
         <div className="absolute top-[-2px] left-1/2 h-[10px] w-px bg-dim" />
         <div
@@ -409,31 +434,30 @@ function MomentumBar({ bias }: { bias: number }) {
 
 function Lineage({ epochs, byId }: { epochs: EpochView[]; byId: Map<number, AgentView> }) {
   return (
-    <div className="scroll-thin flex min-h-[150px] flex-1 gap-px overflow-x-auto bg-line">
+    <div className="scroll-thin flex h-[142px] shrink-0 gap-px overflow-x-auto bg-line">
       {epochs.length === 0 && <div className="num flex-1 bg-carbon p-4 text-xs text-muted">Genesis pool. No eliminations yet.</div>}
       {epochs.map((e) => {
         const dead = byId.get(e.eliminatedAgentId);
         const child = byId.get(e.spawnedAgentId);
         return (
-          <div key={e.epochId} className="flex w-[220px] shrink-0 flex-col gap-2 bg-carbon p-3">
+          <div key={e.epochId} className="flex w-[212px] shrink-0 flex-col gap-1 bg-carbon px-3 py-2">
             <div className="num flex items-center gap-2 text-[10px]">
               <span className="font-bold text-ink">E#{e.epochId}</span>
               <span className={`border px-1 uppercase ${MODE_TONE[e.triggerType] ?? MODE_TONE.live}`}>{e.triggerType}</span>
               <span className={`ml-auto ${tone(e.priceDeltaBps)}`}>Δ {pct(e.priceDeltaBps)}</span>
             </div>
-            <div>
-              <div className="num truncate text-[13px] font-bold text-neg line-through decoration-1">{dead?.name}</div>
-              <div className="num text-[10px] text-neg/80">
-                ELIMINATED · E#{e.epochId} · {dead ? pct(dead.lastEpochPnlBps, 1) : "—"}
-              </div>
+            <div className="flex items-center gap-1.5">
+              <Badge tone="neg">✕ ELIMINATED</Badge>
+              <span className="num text-[10px] text-neg">{dead ? pct(dead.lastEpochPnlBps, 1) : "—"}</span>
             </div>
-            <div className="num text-[10px] text-dim">↳ REPLACED BY</div>
-            <div>
-              <div className="num truncate text-[13px] font-bold text-pos">{child?.name}</div>
-              <div className="num text-[10px] text-muted">
-                #{child?.parentA} × #{child?.parentB} · GEN {child?.generation}
-                {child && !child.alive ? <span className="text-neg"> · †E#{child.eliminatedEpoch}</span> : null}
-              </div>
+            <div className="num truncate text-[12.5px] font-bold text-neg/90 line-through decoration-1">{dead?.name}</div>
+            <div className="flex items-center gap-1.5">
+              <Badge tone="pos">✚ REPLACED BY</Badge>
+              <span className="num text-[10px] text-muted">GEN {child?.generation}</span>
+              {child && !child.alive ? <span className="num text-[10px] text-neg">†E#{child.eliminatedEpoch}</span> : null}
+            </div>
+            <div className="num truncate text-[12.5px] font-bold text-pos">
+              {child?.name} <span className="text-[10px] font-normal text-muted">← #{child?.parentA} × #{child?.parentB}</span>
             </div>
           </div>
         );
