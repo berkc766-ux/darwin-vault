@@ -4,7 +4,7 @@
 
 **A self-evolving on-chain strategy vault powered by natural selection, Pyth Entropy, and sub-second execution on Monad.**
 
-> Built from scratch at **Monad Blitz Ankara v4** · Live on **Monad Testnet (`chainId: 10143`)** · Verified Smart Contract · Zero Mocks
+> Built from scratch at **Monad Blitz Antalya v4** · Live on **Monad Testnet (`chainId: 10143`)** · Verified Smart Contract · Zero Mocks
 
 | Resource | Details |
 |---|---|
@@ -44,7 +44,7 @@ Geleneksel DeFi kasaları (vault) sabit bir strateji çalıştırır veya bir y�
 - **Tek İşlemde Tam Evrim (`runEpoch`):** Her turda tek bir Monad işlemi; 4 stratejiyi fiyat hareketine göre puanlar, en kötü olanı eler, en başarılı iki stratejiyi **Pyth Entropy v2** doğrulanabilir rastgeleliğiyle çaprazlayıp mutasyona uğratarak yeni nesil (`Gen N+1`) bir yavru üretir (her 3. turda genetik çeşitliliği korumak için dışarıdan rastgele `WILD` bir strateji katılır) ve kasa ağırlıklarını (`10.000 bps`) en güçlü stratejilere kaydırır.
 - **Neden Monad?** `eth_sendRawTransactionSync` (EIP-7966) sayesinde işlem gönderildiği aynı HTTP çağrısında makbuzuyla (`TransactionReceipt`) birlikte **~200–700 ms** içinde kesinleşir. Monad'ın `gas limit` bazlı ücretlendirme modeline özel düz `25.000` gas tamponu ve `Multicall3` okuma birleştirmesi uygulanmıştır.
 - **Birebir Zincir Tekrar Oynatımı (Zero Mock & Proof):** Arayüzdeki **Ada (Island)** animasyonu, **Soy Ağacı (Family Tree)** ve **"Evrim İşe Yaradı mı?" ($1,000 Kasa vs. ETH HODL)** grafikleri hiçbir sunucu veritabanı kullanmaz; tamamı sözleşmedeki tamsayı matematiğinin tarayıcıda yeniden hesaplanmasıyla üretilir ve canlı sözleşme ağırlıklarıyla kuruşu kuruşuna karşılaştırılarak **Proof (`matchesChain = true`)** rozetiyle doğrulanır.
-- **Etkinlik Boyunca Evrim (v1 → v2 → v3):** Proje sıfırdan Monad Blitz Ankara v4 sırasında geliştirilmiş ve aynı gün Monad Testnet'e 3 sürüm olarak deploy edilmiştir: **v1** (ortalama alma çaprazlaması yüzünden tek stratejiye yakınsama dersi) → **v2** (tekdüze çaprazlama, zırh maliyeti, her 3 turda yabancı katılımı ve sezonlar) → **v3** (Pyth Entropy v2 kriptografik rastgelelik ve ziyaretçi/admin korumaları).
+- **Etkinlik Boyunca Evrim (v1 → v2 → v3):** Proje sıfırdan Monad Blitz Antalya v4 sırasında geliştirilmiş ve aynı gün Monad Testnet'e 3 sürüm olarak deploy edilmiştir: **v1** (ortalama alma çaprazlaması yüzünden tek stratejiye yakınsama dersi) → **v2** (tekdüze çaprazlama, zırh maliyeti, her 3 turda yabancı katılımı ve sezonlar) → **v3** (Pyth Entropy v2 kriptografik rastgelelik ve ziyaretçi/admin korumaları).
 
 </details>
 
@@ -52,7 +52,7 @@ Geleneksel DeFi kasaları (vault) sabit bir strateji çalıştırır veya bir y�
 
 ## Table of Contents
 
-1. [Monad Blitz Ankara v4 — Judge Evaluation Guide (Gates, Eligibility & Rubric)](#1-monad-blitz-ankara-v4--judge-evaluation-guide)
+1. [Monad Blitz Antalya v4 — Judge Evaluation Guide (Gates, Eligibility & Rubric)](#1-monad-blitz-antalya-v4--judge-evaluation-guide)
 2. [Problem Statement, Target Users & Long-Term Viability](#2-problem-statement-target-users--long-term-viability)
 3. [How DarwinVault Works (Plain-English Walkthrough)](#3-how-darwinvault-works-plain-english-walkthrough)
 4. [90-Second Live Demo Script](#4-90-second-live-demo-script)
@@ -69,15 +69,15 @@ Geleneksel DeFi kasaları (vault) sabit bir strateji çalıştırır veya bir y�
 
 ---
 
-## 1. Monad Blitz Ankara v4 — Judge Evaluation Guide
+## 1. Monad Blitz Antalya v4 — Judge Evaluation Guide
 
-This section maps DarwinVault directly against every **Gate**, **Eligibility rule**, and **Weighted Scoring Criterion** defined in the official **Monad Blitz Ankara v4** brief.
+This section maps DarwinVault directly against every **Gate**, **Eligibility rule**, and **Weighted Scoring Criterion** defined in the official **Monad Blitz Antalya v4** brief.
 
 ### Step 1 · Gates (All Three Passed)
 
 | Gate | Status | Verifiable Evidence |
 |---|---|---|
-| **1. Built at the event.** *Repo shows the work. Disclose prior work.* | ✅ **PASS** | **Zero prior code.** All smart contracts, tests, frontend components, Web Audio synth, and documentation were written from scratch today during Monad Blitz Ankara v4. The public Git commit history shows the exact step-by-step build progression from initial scaffold (`e04f3ce`) → v1 arena → creature DNA cards → floating island → v2 diversity engine → v3 Pyth Entropy + lineage charts → public visitor rate-limiting (`6746a3b`). Full disclosure in [§14](#14-prior-work-disclosure--ecosystem-credits). |
+| **1. Built at the event.** *Repo shows the work. Disclose prior work.* | ✅ **PASS** | **Zero prior code.** All smart contracts, tests, frontend components, Web Audio synth, and documentation were written from scratch today during Monad Blitz Antalya v4. The public Git commit history shows the exact step-by-step build progression from initial scaffold (`e04f3ce`) → v1 arena → creature DNA cards → floating island → v2 diversity engine → v3 Pyth Entropy + lineage charts → public visitor rate-limiting (`6746a3b`). Full disclosure in [§14](#14-prior-work-disclosure--ecosystem-credits). |
 | **2. Deployed on Monad.** *Contract address with code on testnet.* | ✅ **PASS** | Live **v3** contract deployed on Monad Testnet (`chainId: 10143`) at [`0x7d96BcD574eEE1B429D326d65095E8B21DDbE599`](https://testnet.monadscan.com/address/0x7d96BcD574eEE1B429D326d65095E8B21DDbE599#code) with **verified Solidity source code** on MonadScan & MonadVision. Earlier Blitz iterations **v1** and **v2** are also live and inspectable on Monad Testnet ([§9](#9-iterative-engineering-at-the-blitz-v1--v2--v3)). |
 | **3. Honest pitch.** *The headline claim actually works.* | ✅ **PASS** | Every claim in the pitch — on-chain DNA storage, PnL evaluation, worst-agent elimination, top-two uniform crossover + Pyth Entropy mutation, 3rd-round newcomer injection, 10,000 bps fitness rebalancing, MON deposit/withdrawal, and exact client-side chain replay — executes live in [`DarwinVault.sol`](contracts/src/DarwinVault.sol). What is simulated vs. live is explicitly separated upfront in [§12](#12-honest-scope-what-is-real-what-is-simulated--known-limits). |
 
@@ -563,7 +563,7 @@ In accordance with Monad Blitz's **Honest Pitch** gate and **Presentation** crit
 
 ## 14. Prior Work Disclosure & Ecosystem Credits
 
-- **Prior Work Disclosure:** **None.** Every line of code in `contracts/` and `web/`, the genetic algorithm mechanics, the SVG creature renderer, the Web Audio synthesizer, and this documentation were created from scratch today during **Monad Blitz Ankara v4**. Standard open-source packages (`hardhat`, `next`, `react`, `viem`, `wagmi`, `tailwindcss`, `lucide-react`) were used as dependencies; no boilerplate starter kits or pre-existing repositories were used.
+- **Prior Work Disclosure:** **None.** Every line of code in `contracts/` and `web/`, the genetic algorithm mechanics, the SVG creature renderer, the Web Audio synthesizer, and this documentation were created from scratch today during **Monad Blitz Antalya v4**. Standard open-source packages (`hardhat`, `next`, `react`, `viem`, `wagmi`, `tailwindcss`, `lucide-react`) were used as dependencies; no boilerplate starter kits or pre-existing repositories were used.
 - **Vibe-Coding & AI Disclosure:** Built iteratively using AI coding assistants in the official Monad Blitz vibe-coding spirit, guided by real on-chain experiments across v1, v2, and v3.
 - **Monad Ecosystem & Infrastructure Credits:**
   - **Monad Testnet** (`eth_sendRawTransactionSync`, `Multicall3`, 0.3s blocks / 0.6s finality)
